@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dp2220-bmc-analyzer"
+version = "0.2.0"
+description = "DP2220 / AMI BMC support log one-click analyzer"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+bmc-analyze = "bmc_analyzer.cli:main"
+bmc-analyze-gui = "bmc_analyzer.gui:main"
+
+[tool.setuptools]
+packages = ["bmc_analyzer"]
