@@ -70,7 +70,7 @@ def analyze_bundle(root: Path) -> Dict[str, Any]:
     serial_log = read_text(root / "Logs" / "bmc_serial.log")
     fsc_log = read_text(logs_dir / "bmc_fsc_debug.txt")
     findings = build_findings(sel["events"], current_alarms, bafi)
-    operational_findings, fan_analysis, sensor_monitor = build_operational_findings(
+    operational_findings, fan_analysis, sensor_monitor, redisdb = build_operational_findings(
         full_bmc_version, serial_log, fsc_log, sensors
     )
     findings.extend(operational_findings)
@@ -162,7 +162,7 @@ def analyze_bundle(root: Path) -> Dict[str, Any]:
             "fan_readings": fan_readings,
             "fan_analysis": fan_analysis,
         },
-        "process_analysis": {"sensor_monitor": sensor_monitor},
+        "process_analysis": {"sensor_monitor": sensor_monitor, "redisdb_task": redisdb},
         "sel": {
             "info": sel["info"],
             "event_count": len(sel["events"]),

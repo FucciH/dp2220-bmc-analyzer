@@ -6,6 +6,7 @@ from typing import Any, Dict, Iterable, List, Tuple
 
 
 BMC_IPMIMAIN_SAFE_VERSION = "41.16.62"
+BMC_REDISDB_AFFECTED_MIN_VERSION = "41.16.40"
 FAN_FULL_SPEED_PWM = 95.0
 
 
@@ -174,6 +175,18 @@ def version_less_than(value: str, minimum: str) -> bool:
     return current + (0,) * (width - len(current)) < target + (0,) * (width - len(target))
 
 
+def version_in_range(value: str, minimum: str, maximum_exclusive: str) -> bool:
+    """Return whether a dotted version is in [minimum, maximum_exclusive)."""
+    current = version_tuple(value)
+    lower = version_tuple(minimum)
+    upper = version_tuple(maximum_exclusive)
+    if not current or not lower or not upper:
+        return False
+    width = max(len(current), len(lower), len(upper))
+    normalized = current + (0,) * (width - len(current))
+    return lower + (0,) * (width - len(lower)) <= normalized < upper + (0,) * (width - len(upper))
+
+
 def analyze_sensor_monitor_crash(serial_log: str) -> Dict[str, Any]:
     """Correlate SensorMonitor crashes with AMI recovery/reset completion."""
     fault = re.compile(
@@ -255,6 +268,44 @@ def analyze_sensor_monitor_crash(serial_log: str) -> Dict[str, Any]:
         "max_crashes_before_recovery": max((cycle["crash_count"] for cycle in cycles), default=0),
         "stable_seconds_after_recovery": stable_seconds,
         "cycles": cycles,
+        "hits": hits,
+    }
+
+
+def analyze_redisdb_crash(serial_log: str) -> Dict[str, Any]:
+    """Find RedisDBTask SIGSEGV and use a later year-2000 timestamp as BMC-reset evidence."""
+    fault = re.compile(
+        r"(?:RedisDBTask.*(?:received\s+SIGSEGV|seg(?:mentation|ment)?\s*fault|signal\s*(?:11|SEGV)|段错误)"
+        r"|(?:received\s+SIGSEGV|seg(?:mentation|ment)?\s*fault|signal\s*(?:11|SEGV)|段错误).*RedisDBTask)",
+        re.IGNORECASE,
+    )
+    reset_clock = re.compile(r"\b2000-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}", re.IGNORECASE)
+    timestamp_pattern = re.compile(
+        r"(\d{4}-\d{2}-\d{2}(?:T|\s)\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[+-]\d{2}:\d{2}|Z)?)"
+    )
+    lines = serial_log.splitlines()
+    reset_indexes = [index for index, line in enumerate(lines) if reset_clock.search(line)]
+    hits = []
+    for index, line in enumerate(lines):
+        if not fault.search(line):
+            continue
+        reset_index = next((position for position in reset_indexes if position > index), None)
+        timestamp_match = timestamp_pattern.search(line)
+        hits.append(
+            {
+                "line_number": index + 1,
+                "timestamp": timestamp_match.group(1) if timestamp_match else "",
+                "line": line.strip()[:800],
+                "bmc_reset_after": reset_index is not None,
+                "reset_line_number": reset_index + 1 if reset_index is not None else None,
+                "reset_evidence": lines[reset_index].strip()[:800] if reset_index is not None else "",
+            }
+        )
+    reset_count = sum(1 for hit in hits if hit["bmc_reset_after"])
+    return {
+        "count": len(hits),
+        "reset_count": reset_count,
+        "unreset_count": len(hits) - reset_count,
         "hits": hits,
     }
 
@@ -418,9 +469,10 @@ def build_operational_findings(
     serial_log: str,
     fsc_log: str,
     sensors: List[Dict[str, Any]],
-) -> Tuple[List[Dict[str, Any]], Dict[str, Any], Dict[str, Any]]:
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
     findings: List[Dict[str, Any]] = []
     sensor_monitor = analyze_sensor_monitor_crash(serial_log)
+    redisdb = analyze_redisdb_crash(serial_log)
     fan = analyze_fan_state(sensors, serial_log, fsc_log, sensor_monitor)
 
     if version_less_than(bmc_version, BMC_IPMIMAIN_SAFE_VERSION):
@@ -526,6 +578,57 @@ def build_operational_findings(
             }
         )
 
+    if redisdb["count"]:
+        affected_version = version_in_range(
+            bmc_version, BMC_REDISDB_AFFECTED_MIN_VERSION, BMC_IPMIMAIN_SAFE_VERSION
+        )
+        latest_hit = redisdb["hits"][-1]
+        first_hit = redisdb["hits"][0]
+        unreset = redisdb["unreset_count"] > 0
+        findings.append(
+            {
+                "rule_id": "BMC-PROC-003",
+                "severity": "critical" if unreset else "warning",
+                "title": (
+                    "RedisDBTask 段错误且 BMC 未复位：已知严重风险"
+                    if unreset
+                    else "RedisDBTask 段错误后 BMC 已复位：仍须完成已知整改"
+                ),
+                "description": (
+                    "bmc_serial.log 检测到 RedisDBTask received SIGSEGV。"
+                    + (
+                        "当前版本处于 41.16.4x 至 41.16.61 的已知受影响范围。"
+                        if affected_version
+                        else "该进程段错误本身仍属于 BMC 异常。"
+                    )
+                    + (
+                        "其后未发现 2000- 时间戳，未确认 BMC 已复位，属于必须立即处理的严重风险。"
+                        if unreset
+                        else "其后发现 2000- 时间戳，表明 BMC 已发生复位；复位只能暂时恢复，已知问题仍然存在，必须整改。"
+                    )
+                ),
+                "sensor": "BMC RedisDBTask",
+                "event": "RedisDBTask received SIGSEGV",
+                "count": redisdb["count"],
+                "first_timestamp": first_hit.get("timestamp", ""),
+                "latest_timestamp": latest_hit.get("timestamp", ""),
+                "record_ids": [],
+                "all_recovered": False,
+                "current": unreset,
+                "status_label": "未复位，严重风险" if unreset else "已复位，仍须整改",
+                "recommendation": (
+                    f"将 BMC 升级至 {BMC_IPMIMAIN_SAFE_VERSION}（V62）或以上已验证版本。"
+                    "即使日志显示 BMC 已复位，也不能将工单关闭为已恢复；升级前持续监控 BMC 管理接口和业务状态。"
+                ),
+                "source": "Logs/bmc_serial.log",
+                "evidence": (
+                    f"RedisDBTask 段错误 {redisdb['count']} 次；"
+                    f"已发现复位证据 {redisdb['reset_count']} 次，未发现复位证据 {redisdb['unreset_count']} 次。"
+                    f"最近记录 Line {latest_hit['line_number']}: {latest_hit['line']}"
+                ),
+            }
+        )
+
     if fan["current_full_speed"] or fan["explicit_log_hits"]:
         pwm_text = ", ".join(f"{item['name']}={item['reading']:g}%" for item in fan["pwm"])
         cause_text = "；".join(cause["label"] for cause in fan["possible_causes"])
@@ -552,4 +655,4 @@ def build_operational_findings(
                 "evidence": pwm_text or fan["explicit_log_hits"][-1],
             }
         )
-    return findings, fan, sensor_monitor
+    return findings, fan, sensor_monitor, redisdb

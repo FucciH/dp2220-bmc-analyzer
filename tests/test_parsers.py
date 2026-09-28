@@ -3,9 +3,11 @@ import unittest
 from bmc_analyzer.parsers import parse_current_alarms, parse_pipe_tables, parse_sel, parse_sel_detail, parse_sensors
 from bmc_analyzer.rules import (
     analyze_fan_state,
+    analyze_redisdb_crash,
     analyze_sensor_monitor_crash,
     build_findings,
     build_operational_findings,
+    version_in_range,
     version_less_than,
 )
 
@@ -56,6 +58,10 @@ ipmitool sel elist
         self.assertTrue(version_less_than("41.16.57", "41.16.62"))
         self.assertFalse(version_less_than("41.16.62", "41.16.62"))
         self.assertFalse(version_less_than("41.16.100", "41.16.62"))
+        self.assertTrue(version_in_range("41.16.40", "41.16.40", "41.16.62"))
+        self.assertTrue(version_in_range("41.16.61", "41.16.40", "41.16.62"))
+        self.assertFalse(version_in_range("41.16.39", "41.16.40", "41.16.62"))
+        self.assertFalse(version_in_range("41.16.62", "41.16.40", "41.16.62"))
 
     def test_sensor_monitor_crash_without_reset(self):
         serial = """2026-04-01T10:00:00+08:00 SensorMonitor received segmentation fault signal 11
@@ -84,7 +90,7 @@ ipmitool sel elist
         self.assertEqual(result["recovered_count"], 3)
         self.assertEqual(result["unrecovered_count"], 0)
         self.assertEqual(result["max_crashes_before_recovery"], 3)
-        findings, _, _ = build_operational_findings("41.16.62", serial, "", [])
+        findings, _, _, _ = build_operational_findings("41.16.62", serial, "", [])
         process_finding = next(item for item in findings if item["rule_id"] == "BMC-PROC-002")
         self.assertEqual(process_finding["severity"], "info")
 
@@ -95,6 +101,31 @@ ipmitool sel elist
 """
         result = analyze_sensor_monitor_crash(serial)
         self.assertEqual(result["stable_seconds_after_recovery"], 86400)
+
+    def test_redisdb_crash_with_2000_timestamp_requires_remediation(self):
+        serial = """2026-04-01T10:00:00+08:00 Thread 812 (RedisDBTask) received SIGSEGV
+2000-01-01T08:00:02+08:00 BMC startup
+2026-04-01T10:10:00+08:00 clock synchronized
+"""
+        result = analyze_redisdb_crash(serial)
+        self.assertEqual(result["reset_count"], 1)
+        self.assertEqual(result["unreset_count"], 0)
+        findings, _, _, _ = build_operational_findings("41.16.57", serial, "", [])
+        finding = next(item for item in findings if item["rule_id"] == "BMC-PROC-003")
+        self.assertEqual(finding["severity"], "warning")
+        self.assertEqual(finding["status_label"], "已复位，仍须整改")
+        self.assertIn("41.16.62", finding["recommendation"])
+
+    def test_redisdb_crash_without_reset_is_critical(self):
+        serial = """2026-04-01T10:00:00+08:00 Thread 812 (RedisDBTask) received SIGSEGV
+2026-04-01T10:10:00+08:00 other log
+"""
+        result = analyze_redisdb_crash(serial)
+        self.assertEqual(result["unreset_count"], 1)
+        findings, _, _, _ = build_operational_findings("41.16.57", serial, "", [])
+        finding = next(item for item in findings if item["rule_id"] == "BMC-PROC-003")
+        self.assertEqual(finding["severity"], "critical")
+        self.assertEqual(finding["status_label"], "未复位，严重风险")
 
     def test_all_fans_full_speed(self):
         sensors = [
@@ -118,10 +149,11 @@ ipmitool sel elist
         self.assertEqual(result["status"], "unknown")
 
     def test_low_bmc_version_finding(self):
-        findings, fan, process = build_operational_findings("41.16.57", "", "", [])
+        findings, fan, process, redisdb = build_operational_findings("41.16.57", "", "", [])
         self.assertEqual(findings[0]["rule_id"], "BMC-FW-001")
         self.assertEqual(fan["status"], "unknown")
         self.assertEqual(process["count"], 0)
+        self.assertEqual(redisdb["count"], 0)
 
 
 if __name__ == "__main__":
