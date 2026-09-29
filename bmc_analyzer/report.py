@@ -82,6 +82,11 @@ def _finding_cards(findings: List[Dict[str, Any]]) -> str:
             evidence = f"{item.get('source', '')} · Record {', '.join(item.get('record_ids', [])[-6:]) or '-'}"
         description = f'<p>{h(item["description"])}</p>' if item.get("description") else ""
         rule_id = f" · {h(item['rule_id'])}" if item.get("rule_id") else ""
+        reference = f'<p class="evidence">规则依据：{h(item["rule_reference"])}</p>' if item.get("rule_reference") else ""
+        if item.get("document_severity"):
+            reference += f'<p class="evidence">文档事件等级：{h(item["document_severity"])}（与诊断处置优先级分别评估）</p>'
+        precautions = f'<p><strong>操作前提：</strong>{h(item["operation_precautions"])}</p>' if item.get("operation_precautions") else ""
+        supporting = "".join(f'<p class="evidence">BIOS 串口 Line {h(row["line_number"])}：{h(row["line"])}</p>' for row in item.get("supporting_evidence", [])[:10])
         cards.append(
             f'''<article class="finding {h(item['severity'])}">
               <div class="finding-head"><span class="badge">{h(SEVERITY_LABELS[item['severity']])}</span><span class="state">{h(state)}</span></div>
@@ -89,6 +94,7 @@ def _finding_cards(findings: List[Dict[str, Any]]) -> str:
               <p class="meta">{h(item.get('latest_timestamp', ''))} · 共 {h(item.get('count', 1))} 次{rule_id}</p>
               {description}
               <p><strong>建议：</strong>{h(item.get('recommendation', ''))}</p>
+              {precautions}{reference}{supporting}
               <p class="evidence">证据：{h(evidence)}</p>
             </article>'''
         )
@@ -145,7 +151,7 @@ details{{border-top:1px solid var(--line);padding:14px 0}} details:first-of-type
 .timeline{{list-style:none;padding:0;margin:0}} .timeline li{{display:grid;grid-template-columns:170px 1fr;gap:18px;padding:10px 0;border-bottom:1px solid var(--line)}} .timeline time{{color:var(--muted);font-variant-numeric:tabular-nums}} .timeline span{{margin-left:12px}} .timeline em{{float:right;color:var(--muted);font-style:normal}}
 footer{{color:var(--muted);text-align:center;margin-top:28px}} @media(max-width:800px){{.hero{{display:block}}.health{{display:inline-block;margin-top:12px}}.metrics,.facts{{grid-template-columns:repeat(2,1fr)}}.findings{{grid-template-columns:1fr}}.timeline li{{grid-template-columns:1fr;gap:2px}}}} @media print{{body{{background:#fff;color:#111}}.shell{{max-width:none}}.panel,.metric,.finding,.fact{{background:#fff;border-color:#bbb}}.subtitle,.meta,.evidence,.empty,.fact span{{color:#555}}details{{break-inside:avoid}}}}
 </style></head><body><main class="shell">
-<header class="hero"><div><div class="eyebrow">DP2220 · AMI BMC Analyzer v0.2</div><h1>BMC 日志分析报告</h1><div class="subtitle">{h(report['bundle_name'])} · 采集时间 {h(report['collection_time'] or '未知')}</div></div><div class="health {h(health)}">{h(HEALTH_LABELS[health])}</div></header>
+<header class="hero"><div><div class="eyebrow">DP2220 · AMI BMC Analyzer v0.3</div><h1>BMC 日志分析报告</h1><div class="subtitle">{h(report['bundle_name'])} · 采集时间 {h(report['collection_time'] or '未知')}</div></div><div class="health {h(health)}">{h(HEALTH_LABELS[health])}</div></header>
 <section class="metrics"><div class="metric"><strong>{summary['current_alarm_count']}</strong><span>当前告警</span></div><div class="metric"><strong>{summary['critical_count']}</strong><span>严重发现</span></div><div class="metric"><strong>{summary['warning_count']}</strong><span>需关注项</span></div><div class="metric"><strong>{report['sel']['event_count']}</strong><span>SEL 事件</span></div></section>
 <section class="panel diagnosis"><h2>研判结论</h2><p>{_diagnosis(report)}</p></section>{clock_warning}
 <section class="panel"><h2>设备基本信息</h2><div class="facts">
@@ -193,7 +199,7 @@ def write_index(items: List[Dict[str, Any]], output_dir: Path, source_name: str)
         )
     index = f'''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>BMC 分析结果</title><style>
 body{{margin:0;background:#08111f;color:#edf4ff;font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif}}main{{max-width:1000px;margin:auto;padding:42px 24px}}h1{{margin-bottom:4px}}p{{color:#91a4bd}}table{{margin-top:24px;width:100%;border-collapse:collapse;background:#101c2e;border:1px solid #263850;border-radius:14px;overflow:hidden}}th,td{{padding:13px;text-align:left;border-bottom:1px solid #263850}}th{{color:#9ccfee}}a{{color:#4bc0ff}}.critical{{color:#ff667a}}.warning{{color:#ffbf5b}}.normal{{color:#42d392}}
-</style></head><body><main><div style="color:#4bc0ff;font-weight:700">DP2220 · AMI BMC Analyzer v0.2</div><h1>分析完成：{len(items)} 台服务器</h1><p>来源：{h(source_name)}。点击序列号查看完整报告。</p><table><thead><tr><th>序列号</th><th>型号</th><th>采集时间</th><th>健康结论</th><th>当前告警</th><th>严重发现</th></tr></thead><tbody>{''.join(rows)}</tbody></table></main></body></html>'''
+</style></head><body><main><div style="color:#4bc0ff;font-weight:700">DP2220 · AMI BMC Analyzer v0.3</div><h1>分析完成：{len(items)} 台服务器</h1><p>来源：{h(source_name)}。点击序列号查看完整报告。</p><table><thead><tr><th>序列号</th><th>型号</th><th>采集时间</th><th>健康结论</th><th>当前告警</th><th>严重发现</th></tr></thead><tbody>{''.join(rows)}</tbody></table></main></body></html>'''
     path = output_dir / "index.html"
     path.write_text(index, encoding="utf-8")
     return path

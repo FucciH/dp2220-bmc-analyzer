@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import zipfile
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Iterator, List, Tuple
 
 
@@ -26,7 +27,8 @@ def is_archive(path: Path) -> bool:
 def _safe_member(name: str) -> bool:
     normalized = name.replace("\\", "/")
     candidate = PurePosixPath(normalized)
-    return not candidate.is_absolute() and ".." not in candidate.parts
+    windows = PureWindowsPath(normalized)
+    return not candidate.is_absolute() and not windows.drive and not windows.root and ".." not in candidate.parts
 
 
 def _extract_zip(source: Path, destination: Path) -> None:
@@ -54,6 +56,12 @@ def _external_extractor() -> List[str]:
         return ["bsdtar"]
     if shutil.which("7z"):
         return ["7z"]
+    if os.name == "nt":
+        for directory in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")):
+            if directory:
+                executable = Path(directory) / "7-Zip" / "7z.exe"
+                if executable.is_file():
+                    return [str(executable)]
     if shutil.which("unrar"):
         return ["unrar"]
     raise ArchiveError("RAR/7z 解压需要 bsdtar、7-Zip 或 unrar；请安装其中之一。")
@@ -61,7 +69,8 @@ def _external_extractor() -> List[str]:
 
 def _extract_external(source: Path, destination: Path) -> None:
     tool = _external_extractor()[0]
-    if tool == "bsdtar":
+    name = Path(tool).stem.lower()
+    if name == "bsdtar":
         listing = subprocess.run(
             [tool, "-tf", str(source)], capture_output=True, text=True, errors="replace"
         )
@@ -71,7 +80,15 @@ def _extract_external(source: Path, destination: Path) -> None:
             if not _safe_member(name):
                 raise ArchiveError(f"压缩包包含不安全路径: {name}")
         command = [tool, "-xf", str(source), "-C", str(destination)]
-    elif tool == "7z":
+    elif name == "7z":
+        listing = subprocess.run([tool, "l", "-slt", "-ba", str(source)], capture_output=True, text=True, errors="replace")
+        if listing.returncode != 0:
+            raise ArchiveError(listing.stderr.strip() or "无法读取压缩包目录")
+        for line in listing.stdout.splitlines():
+            if line.startswith("Path = ") and not _safe_member(line[7:]):
+                raise ArchiveError(f"压缩包包含不安全路径: {line[7:]}")
+            if line.startswith(("Symbolic Link = ", "Hard Link = ")) and line.split(" = ", 1)[1].strip():
+                raise ArchiveError("压缩包包含链接成员，已拒绝解压")
         command = [tool, "x", "-y", f"-o{destination}", str(source)]
     else:
         command = [tool, "x", "-o+", str(source), str(destination)]

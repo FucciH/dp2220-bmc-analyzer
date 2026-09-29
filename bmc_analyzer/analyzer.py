@@ -16,7 +16,14 @@ from .parsers import (
     parse_sensors,
     read_text,
 )
-from .rules import build_findings, build_operational_findings
+from .rules import (
+    analyze_memory_configuration,
+    analyze_storage_events,
+    build_findings,
+    build_inventory_findings,
+    build_memory_findings,
+    build_operational_findings,
+)
 
 
 def _tables_named(tables: List[Dict[str, Any]], label: str) -> List[Dict[str, Any]]:
@@ -70,8 +77,9 @@ def analyze_bundle(root: Path) -> Dict[str, Any]:
     serial_log = read_text(root / "Logs" / "bmc_serial.log")
     fsc_log = read_text(logs_dir / "bmc_fsc_debug.txt")
     findings = build_findings(sel["events"], current_alarms, bafi)
-    operational_findings, fan_analysis, sensor_monitor, redisdb = build_operational_findings(
-        full_bmc_version, serial_log, fsc_log, sensors
+    findings.extend(build_inventory_findings(component_tables))
+    operational_findings, fan_analysis, sensor_monitor, redisdb, ac_cpld = build_operational_findings(
+        full_bmc_version, serial_log, fsc_log, sensors, sel["events"], firmware
     )
     findings.extend(operational_findings)
     severity_order = {"critical": 0, "warning": 1, "info": 2}
@@ -85,11 +93,19 @@ def analyze_bundle(root: Path) -> Dict[str, Any]:
     dimms = dimm_tables[0]["rows"] if dimm_tables else []
     installed_dimms = [row for row in dimms if _to_int(row.get("CapacityMiB")) > 0]
     memory_gib = sum(_to_int(row.get("CapacityMiB")) for row in installed_dimms) / 1024
+    memory_analysis = analyze_memory_configuration(dimms, sel["events"], read_text(logs_dir / "hostsystemuart"))
+    findings.extend(build_memory_findings(memory_analysis))
 
     storage = []
     for table in _tables_named(component_tables, "Storage Device Info"):
         if "Protocol" in table["headers"]:
             storage.extend(table["rows"])
+    raid_context = _scan_raid_context(root)
+    storage_findings, storage_analysis = analyze_storage_events(sel["events"], raid_context)
+    findings.extend(storage_findings)
+    findings.sort(
+        key=lambda item: (severity_order.get(item["severity"], 9), item.get("latest_timestamp", ""))
+    )
     network_tables = _tables_named(component_tables, "BMC Network Interface")
     network = network_tables[0]["rows"] if network_tables else []
     pcie_tables = _tables_named(component_tables, "PCIE Device Info")
@@ -133,6 +149,7 @@ def analyze_bundle(root: Path) -> Dict[str, Any]:
         "Logs/log/curAlarm.log",
         "Logs/bmc_serial.log",
         "Logs/log/bmc_fsc_debug.txt",
+        "Logs/log/hostsystemuart",
     ]
 
     return {
@@ -149,8 +166,10 @@ def analyze_bundle(root: Path) -> Dict[str, Any]:
             "dimms": dimms,
             "installed_dimm_count": len(installed_dimms),
             "memory_gib": memory_gib,
+            "memory_analysis": memory_analysis,
             "storage": storage,
             "storage_count": len(storage),
+            "storage_analysis": storage_analysis,
             "network": network,
             "pcie": pcie,
             "fru": fru,
@@ -162,7 +181,11 @@ def analyze_bundle(root: Path) -> Dict[str, Any]:
             "fan_readings": fan_readings,
             "fan_analysis": fan_analysis,
         },
-        "process_analysis": {"sensor_monitor": sensor_monitor, "redisdb_task": redisdb},
+        "process_analysis": {
+            "sensor_monitor": sensor_monitor,
+            "redisdb_task": redisdb,
+            "ac_input_cpld": ac_cpld,
+        },
         "sel": {
             "info": sel["info"],
             "event_count": len(sel["events"]),
@@ -184,3 +207,27 @@ def analyze_bundle(root: Path) -> Dict[str, Any]:
 
 def item_unit(sensor: Dict[str, Any]) -> str:
     return str(sensor.get("unit", "")).upper()
+
+
+def _scan_raid_context(root: Path) -> Dict[str, Any]:
+    """Look for optional controller logs without treating BMC inventory as a RAID event log."""
+    name_pattern = re.compile(r"storcli|perccli|megacli|raid.*(?:event|log)|(?:event|log).*raid", re.I)
+    setting_pattern = re.compile(r"maintainpdfailhistory\s*[:=]?\s*(on|off)", re.I)
+    found = False
+    setting = "unknown"
+    for path in root.rglob("*"):
+        if not path.is_file() or path.stat().st_size > 20_000_000:
+            continue
+        candidate = bool(name_pattern.search(path.name))
+        if not candidate and "config" not in path.name.lower():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        match = setting_pattern.search(text)
+        if candidate:
+            found = True
+        if match:
+            setting = match.group(1).lower()
+    return {"broadcom_log_found": found, "maintainpdfailhistory": setting}

@@ -2,7 +2,7 @@
 
 面向现网维护与 FAE 场景的本地离线分析工具。当前版本基于真实 DP2220 / AMI 日志样本开发，可自动读取单台日志，也可从一个工单压缩包中发现并分别分析多台服务器。
 
-## 当前能力（MVP v0.1）
+## 当前能力（v0.3）
 
 - 支持目录、`tar`、`tar.gz`、`tgz`、`zip`、`rar`、`7z`；自动展开工单包内的嵌套 BMC 日志。
 - 提取型号、序列号、UUID、BIOS/BMC 版本、BMC IP/MAC、CPU、内存、PCIe、NVMe/存储与 FRU。
@@ -13,7 +13,14 @@
 - 检查完整 BMC 版本；低于 `41.16.62` 时提示 IPMIMain 内存泄漏及超融合上层 OS 风险。
 - 检查 `bmc_serial.log` 中 SensorMonitor 段错误，并与 AMI 的 `BMC or IPMI reboot OK`/明确复位标记组成恢复周期：恢复后无复发按低风险历史事件展示，频繁自恢复按警告展示，最后一次仍未恢复才按严重风险展示。
 - 检查 `RedisDBTask received SIGSEGV` 已知问题：后续 `2000-` 时间戳视为 BMC 已复位，但仍列为必须升级的整改项；未见复位则列为严重风险。受影响版本为 `41.16.4x` 至 `41.16.61`，处理建议统一为升级至 `41.16.62`（V62）或以上。
+- 关联检查 AC 输入闪断、节点复位、旧版 CPLD 与 IPMIMain/IPMI 调用异常；命中后建议检查双路供电，并将主板 CPLD 升级至 `2.1.5` 或更高版本。
 - 通过全体风扇 PWM（≥95%）和 FSC 日志判断全速状态，关联过温、风扇失效、SensorMonitor/IPMIMain、传感器通信及高性能策略等可能场景。
+- 检查 DIMM 数量、料号、容量、频率及 Memory Device Disabled：数量应为 1、2、4、8、12、16、24 或 32 条，并提示按指定槽位重新安装、排查混插和接触不良。
+- 盘故障告警会提示补采 Broadcom RAID 卡完整日志，并检查 `maintainpdfailhistory`；若为 `on`，建议按变更流程改为 `off`。
+- 识别重复 ECC 记录上限、温度上限越限、Bus Fatal Error、SSL_Cert_Expiry OEM 告警、看门狗复位及 SEL 接近满载；结论保留实际 SEL 时间、记录 ID 和恢复状态。
+- PCIe 资产表为空但 RAID 控制器资产仍存在时，提示资产采集/同步信息不完整，并建议对照 BIOS/OS 枚举结果。
+- 使用告警清单 V09 的 1,042 组去重传感器/事件等级映射（核对 1,605 条 Assert 行），补充告警处理 V11 的 Efuse 与 BMC 内置分区规则；仅导入等级和名称，不导入模拟命令。
+- 报告展示文档规则依据、升级操作前提和 BIOS 串口内存禁用证据；风扇不支持热插拔，RAID 数据风险操作不得为消告警直接执行。
 - 输出可离线打开、可打印为 PDF 的 HTML 报告，同时保留 JSON 结构化结果。
 - 原始日志只在本机临时目录处理，不会上传；真实日志和输出报告均不纳入 Git。
 
@@ -32,6 +39,29 @@ python3 -m bmc_analyzer.gui
 ```
 
 选择日志压缩包、已解压目录，或包含多台日志压缩包的文件夹，点击“开始一键解析”，完成后会自动打开汇总报告。
+
+安装可选拖拽组件后，可直接从资源管理器拖入一个压缩包或文件夹（支持中文、空格路径）。多个日志包请放在同一文件夹后拖入该文件夹。拖拽只是选择本机文件，不上传日志；未安装组件时仍可用按钮选择。
+
+```bash
+python -m pip install -e ".[gui]"
+python launch_gui.py
+```
+
+## Windows 打包 EXE
+
+在 Windows 安装 python.org 的 64 位 Python（建议 3.11/3.12，包含 Tcl/Tk 和 Python Launcher），在项目目录运行：
+
+```bat
+build_windows.bat
+```
+
+脚本创建独立构建环境、安装依赖、运行测试，并打包拖拽组件的 TkDnD 资源。成功后得到 `dist\DP2220-BMC-Analyzer.exe`。首次安装构建依赖需要联网，生成后的 EXE 解析日志无需联网；必须在 Windows 构建 Windows EXE，macOS 不能交叉打包。[TkinterDnD2 打包说明](https://pypi.org/project/tkinterdnd2/)、[PyInstaller 使用说明](https://pyinstaller.org/en/stable/usage.html)。
+
+双击 EXE 后拖入日志，或将单个日志拖到 EXE 图标上，再点击“开始一键解析”。EXE 报告默认写入用户主目录下 `Documents\DP2220_BMC_Reports`，完成后会提示完整路径。请以普通用户运行；管理员权限可能阻止从普通权限的资源管理器拖入文件。
+
+ZIP/TAR 无需其他解压软件；RAR/7z 需要本机安装 7-Zip，程序会自动查找 PATH 或 `Program Files\7-Zip\7z.exe`。当前没有捆绑 7-Zip 安装程序。
+
+如果 ZIP 只有故障分析 PPT/PDF、截图等资料，程序会明确提示缺少原始 BMC 日志，并列出文档名称。请重新从 BMC 的“一键日志收集”导出原始日志，不要将 PPT 重命名为日志包。
 
 > RAR/7z 需要系统具备 `bsdtar`、7-Zip 或 `unrar`。macOS 通常自带 `bsdtar`。tar/zip 使用 Python 标准库，无第三方依赖。
 
@@ -55,6 +85,8 @@ python3 -m unittest discover -s tests -v
 风扇全速优先以所有可读 `Fan*_PWM` 均达到 95% 为当前证据。常见触发场景包括温度保护、单风扇故障后的冗余补偿、SensorMonitor/IPMIMain 或传感器通信异常后的 Fail-safe、BMC 启动/复位期间的暂态，以及人工高性能策略。仅有高 RPM、但没有 PWM 或机型额定转速时，不直接判定全速，以降低误报。
 
 ## H2 演进建议
+
+维护资料更新说明及待确认事项见 [维护资料规则审阅](docs/maintenance-rule-review.md)。
 
 1. **规则库产品化**：把规则拆成可维护 YAML/JSON，覆盖 CPU/MCA、DIMM、PSU、风扇、NVMe、PCIe AER、RAID、BMC 自身异常。
 2. **案例闭环**：每个现场工单沉淀“日志特征 → 根因 → 最终处理”，形成可回归的脱敏样本库。

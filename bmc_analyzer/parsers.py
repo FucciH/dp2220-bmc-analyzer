@@ -64,6 +64,13 @@ def parse_firmware(text: str) -> Dict[str, str]:
     active = re.search(r"^BMC Active Image:\s*\n\s*(\S+)", text, re.MULTILINE)
     if active:
         result["BMC Active Image"] = active.group(1)
+    for label, key in (
+        ("MB CPLD1 Version", "MB CPLD1 Version"),
+        ("MB CPLD2 Version", "MB CPLD2 Version"),
+    ):
+        match = re.search(rf"^{re.escape(label)}:\s*\n\s*([0-9 ]+)", text, re.MULTILINE)
+        if match:
+            result[key] = ".".join(match.group(1).split())
     return result
 
 
@@ -198,4 +205,3 @@ def find_bafi(root: Path) -> Dict[str, Any]:
         if isinstance(triage, dict):
             return triage
     return {}
-

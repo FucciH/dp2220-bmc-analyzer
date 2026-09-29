@@ -6,4 +6,6 @@ dist/
 build/
 output/
 *.spec
-
+.DS_Store
+.venv-build/
+*.egg-info/

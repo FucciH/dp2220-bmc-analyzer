@@ -4,10 +4,14 @@ import re
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Tuple
 
+from .maintenance import PARTITION_SENSORS, EFUSE_STATUS_SENSORS, documented_alarm, upgrade_precautions
+
 
 BMC_IPMIMAIN_SAFE_VERSION = "41.16.62"
 BMC_REDISDB_AFFECTED_MIN_VERSION = "41.16.40"
+CPLD_AC_LOST_SAFE_VERSION = "2.1.5"
 FAN_FULL_SPEED_PWM = 95.0
+VALID_DIMM_COUNTS = (1, 2, 4, 8, 12, 16, 24, 32)
 
 
 CRITICAL_PATTERNS = (
@@ -19,6 +23,8 @@ CRITICAL_PATTERNS = (
     r"non[- ]recoverable",
     r"thermal trip",
     r"machine check.*fatal",
+    r"bus fatal error",
+    r"upper critical going high",
 )
 
 WARNING_PATTERNS = (
@@ -33,6 +39,10 @@ WARNING_PATTERNS = (
     r"failed",
     r"fault",
     r"correctable.*error",
+    r"correctable ecc logging limit reached",
+    r"upper non-critical going high",
+    r"ssl_cert_expiry",
+    r"log almost full",
 )
 
 IGNORE_PATTERNS = (
@@ -51,6 +61,14 @@ IGNORE_PATTERNS = (
 
 def classify(sensor: str, event: str) -> str:
     content = f"{sensor} {event}".lower()
+    catalog = documented_alarm(sensor, event)
+    if catalog:
+        # Capacity is an informational event in the catalog, but still needs
+        # an analyst reminder to preserve diagnostic evidence.
+        if "log almost full" in content or "log full" in content:
+            return "warning"
+        severity = catalog["document_severity"]
+        return "ignore" if severity == "ok" else severity
     if any(re.search(pattern, content) for pattern in CRITICAL_PATTERNS):
         return "critical"
     if any(re.search(pattern, content) for pattern in WARNING_PATTERNS):
@@ -62,12 +80,27 @@ def classify(sensor: str, event: str) -> str:
 
 def recommendation(sensor: str, event: str) -> str:
     content = f"{sensor} {event}".lower()
+    name = sensor.strip().split()[-1].lower() if sensor.strip() else ""
+    if name in PARTITION_SENSORS:
+        return "先导出可获得的日志，核对分区使用率、日志轮转、临时文件和 Flash 读写状态。确认维护窗口及管理连接影响后可按厂商流程冷重启 BMC；仍偏高则补采全量日志并联系技术支持。不得自动删除日志、配置或分区文件，也不能仅凭使用率判定 Flash 损坏。"
+    if name in EFUSE_STATUS_SENSORS:
+        return "核对 MB CPLD1 与整机软件包配套关系，尤其升级后首次出现时。告警处理 V11 提到使用软件 V66 及以上包的配套 MB CPLD1，但不提供其数值版本映射，不能将 V66 当作 CPLD 版本或将 2.1.5 视为已满足此条件。先取得固件配套矩阵；如需整机 AC 重新上电，先保存日志、迁移业务并批准停机窗口，不可直接对现网拔电。"
+    if "ssl_cert_expiry" in content:
+        return "核对 BMC 时间/NTP、证书有效期及升级前版本和配置保留记录。用户指南指出从 V50 及之前跨到 V50 之后时保留旧认证配置可能产生有效期告警（最大支持 10 年）；不能仅凭 SEL 确认此原因。确实到期则更新有效证书；涉及重新升级时先核对升级指导书的版本约束，勿直接沿用维护宝典的网络保留选项。"
+    if "log almost full" in content:
+        return "先导出并保留完整 SEL，再核对日志容量和覆盖策略；检查重复事件来源，避免关键故障证据被覆盖。"
+    if "bus fatal error" in content:
+        return "导出同时间 CPU Crashdump/BAFI、BIOS 和 OS PCIe AER/MCE 日志，定位首错设备与总线路径；核查相关 PCIe 卡、Riser、连接及固件兼容性。"
+    if "correctable ecc logging limit reached" in content:
+        return "记录报错 DIMM 槽位和序列号，保存 BIOS/MRC 与 OS ECC/MCE 日志及实际错误计数。维护宝典与故障处理指南要求安排维护窗口更换对应 DIMM；同时核对混插和安装顺序，更换后复测，仍告警则联系技术支持。涉及插拔先迁移业务、关机并断开所有电源，采取防静电措施。"
     if "frb2" in content or "hang in post" in content:
         return "检查 CPU 安装、供电、BIOS/微码与主板状态；优先结合同时间 Crashdump/BAFI 首错定位，处理后冷启动复测。"
     if "ierr" in content or "caterr" in content or "machine check" in content:
         return "导出并核对 Crashdump/BAFI；按首错 Socket 排查 CPU、主板插槽和供电，保留 PPIN/时间戳供研发复核。"
     if "watchdog" in content or "timer expired" in content:
-        return "回看该事件之前 30 分钟的 CPU、内存和 POST 事件；Watchdog 通常是结果，应优先处理前序硬件异常。"
+        return "先确认触发阶段：BIOS/POST 查硬件和启动异常；OS Load 查系统引导；SMS/OS 查设置看门狗的软件及其响应。补采 KVM/BIOS 串口和 OS 日志；不能只归因于硬件，也不要未经业务确认关闭看门狗。"
+    if re.search(r"\bfan\d*|fan_redundancy", content):
+        return "核查风扇在位、前后转子转速、异物及槽位接触。DP2220 风扇不支持热插拔：先安排维护窗口、迁移业务、关机并断开所有电源，待扇叶停止并采取防静电措施后插拔/交叉测试；故障随风扇则换风扇，固定槽位则排查主板。不得为降噪盲目手动降速。"
     if "configuration error" in content:
         return "核对 CPU/内存拓扑、BIOS 配置和固件兼容矩阵；结合 POST Code 与前序复位原因复查。"
     if "ac lost" in content or "redundancy lost" in content or "power supply" in content:
@@ -77,6 +110,56 @@ def recommendation(sensor: str, event: str) -> str:
     if "thermal" in content or "temperature" in content:
         return "检查风道、风扇、散热器安装与环境进风温度，确认温度恢复后再进行压力测试。"
     return "结合事件时间、对应传感器和相邻 SEL 记录进行现场复核。"
+
+
+def _case_rule(sensor: str, event: str) -> Dict[str, str]:
+    """Decode concrete sample signatures without inferring root cause from case names."""
+    content = f"{sensor} {event}".lower()
+    name = sensor.strip().split()[-1].lower() if sensor.strip() else ""
+    if name in PARTITION_SENSORS and documented_alarm(sensor, event):
+        return {
+            "rule_id": "BMC-STORAGE-001",
+            "description": "BMC 内置存储分区使用率越限可能影响配置保存、日志写入、固件上传和配置备份。此处为分区容量告警，不是服务器硬盘介质故障。",
+        }
+    if name in EFUSE_STATUS_SENSORS and documented_alarm(sensor, event):
+        return {
+            "rule_id": "POWER-EFUSE-001",
+            "description": "检测到板内 Efuse 供电异常事件，需区分 MB CPLD1 配套问题与板内电源故障。不能将该事件直接认定为外部 AC 闪断或 PSU 本体损坏。",
+        }
+    if "ssl_cert_expiry" in content:
+        return {
+            "rule_id": "BMC-CERT-001",
+            "description": "SSL_Cert_Expiry 传感器上报告警；AMI 的通用 OEM 事件文字没有直接说明证书状态。需核对证书有效期与 BMC 时间，现有事件不能区分真实到期、时钟异常或升级后误告警。",
+            "rule_reference": "DP2220 BMC 用户指南 V18，SSL 认证；BMC 告警处理 V11，SSL 证书有效期告警",
+        }
+    if "correctable ecc logging limit reached" in content:
+        return {
+            "rule_id": "MEM-ECC-001",
+            "description": "同一 DIMM 达到可纠错 ECC 日志记录限制。报告统计的是 SEL 事件条数，不等于实际 ECC 次数；持续重复记录需要结合 BIOS/OS 错误计数和交叉测试定位。",
+            "rule_reference": "DP2220 服务器维护宝典 V10，内存 CE 报错；故障处理指南 V07，内存告警处理",
+        }
+    if "temperature" in content and re.search(r"upper (?:non-critical|critical) going high", content):
+        return {
+            "rule_id": "THERMAL-001",
+            "description": "温度传感器记录上限越限。历史越限可能触发风扇保护提速；若已出现 Deassert，表示该事件有恢复记录。是否导致 CPU 保护下电还需 Thermal Trip 或下电原因等额外证据。",
+        }
+    if "bus fatal error" in content:
+        return {
+            "rule_id": "PCIE-BUS-001",
+            "description": "SEL 检测到 Bus Fatal Error，需要定位首错总线或设备。仅此事件无法直接确定 CPU、PCIe 卡或 Riser 中哪一项故障。",
+        }
+    if "watchdog" in content:
+        return {
+            "rule_id": "RESET-WDT-001",
+            "description": "检测到看门狗事件。Power cycle/Hard reset 等动作描述可提示复位机制；即使同秒有 Deassert，也不能据此认定业务挂死的根因已解决。应结合 OS、超融合监控和前序硬件事件分析。",
+            "rule_reference": "DP2220 BMC 告警处理 V11，Watchdog2 告警及不同启动阶段排查",
+        }
+    if "log almost full" in content:
+        return {
+            "rule_id": "BMC-SEL-001",
+            "description": "SEL 存在 Log almost full 事件，关键证据可能因容量限制而丢失；需保存日志并检查重复事件及覆盖策略。",
+        }
+    return {}
 
 
 def _pair_recovery(events: List[Dict[str, Any]]) -> None:
@@ -123,6 +206,12 @@ def build_findings(
                 "recommendation": recommendation(event["sensor"], event["event"]),
                 "source": "Runtime/ipmi_dump/sel.txt",
             }
+            item.update(_case_rule(event["sensor"], event["event"]))
+            catalog = documented_alarm(event["sensor"], event["event"])
+            if catalog:
+                if item.get("rule_reference"):
+                    catalog["rule_reference"] = item["rule_reference"] + "；" + catalog["rule_reference"]
+                item.update(catalog)
             grouped[key] = item
         item["count"] += 1
         item["latest_timestamp"] = event["timestamp"]
@@ -464,16 +553,312 @@ def analyze_fan_state(
     }
 
 
+def analyze_ac_input_cpld_risk(
+    events: List[Dict[str, Any]], serial_log: str, firmware: Dict[str, str]
+) -> Dict[str, Any]:
+    """Correlate AC-loss, node-reset and AMI/IPMI failure evidence on old CPLD."""
+    ac_events = [
+        event for event in events
+        if "ac lost" in f"{event.get('sensor', '')} {event.get('event', '')}".lower()
+    ]
+    ac_assertions = [
+        event for event in ac_events
+        if str(event.get("direction", "")).lower().startswith("assert")
+    ]
+    ac_recoveries = [
+        event for event in ac_events
+        if str(event.get("direction", "")).lower().startswith("deassert")
+    ]
+    reset_events = [
+        event for event in events
+        if (
+            "system boot initiated" in f"{event.get('sensor', '')} {event.get('event', '')}".lower()
+            or "warm reset" in str(event.get("event", "")).lower()
+        )
+        and str(event.get("direction", "")).lower().startswith("assert")
+    ]
+    cpld_versions = {
+        key: firmware.get(key, "")
+        for key in ("MB CPLD1 Version", "MB CPLD2 Version")
+        if firmware.get(key)
+    }
+    old_cpld = any(version_less_than(value, CPLD_AC_LOST_SAFE_VERSION) for value in cpld_versions.values())
+
+    session_timeout = re.compile(
+        r"Attempt to send command on unstarted session|socket may have possible timed out",
+        re.IGNORECASE,
+    )
+    sensor_failure = re.compile(r"Error in Getting Num of Sensor", re.IGNORECASE)
+    write_protect_hang = re.compile(
+        r"(?:CPLD.{0,80}(?:write.?protect|hang|timeout|fail)|(?:write.?protect|hang).{0,80}CPLD)",
+        re.IGNORECASE,
+    )
+    session_hits = session_timeout.findall(serial_log)
+    sensor_hits = sensor_failure.findall(serial_log)
+    direct_hits = [line.strip()[:800] for line in serial_log.splitlines() if write_protect_hang.search(line)]
+    management_abnormal = len(session_hits) >= 5 or len(sensor_hits) >= 5 or bool(direct_hits)
+
+    if direct_hits:
+        confidence = "confirmed"
+    elif ac_assertions and reset_events and old_cpld and management_abnormal:
+        confidence = "high"
+    elif ac_assertions and (reset_events or old_cpld):
+        confidence = "medium"
+    else:
+        confidence = "none"
+    return {
+        "matched": confidence != "none",
+        "confidence": confidence,
+        "ac_lost_count": len(ac_assertions),
+        "ac_recovery_count": len(ac_recoveries),
+        "node_reset_count": len(reset_events),
+        "cpld_versions": cpld_versions,
+        "old_cpld": old_cpld,
+        "session_timeout_count": len(session_hits),
+        "sensor_failure_count": len(sensor_hits),
+        "direct_write_protect_hits": direct_hits,
+        "management_abnormal": management_abnormal,
+    }
+
+
+def analyze_memory_configuration(
+    dimms: List[Dict[str, Any]], events: List[Dict[str, Any]], host_uart: str = ""
+) -> Dict[str, Any]:
+    _pair_recovery(events)
+    installed = [item for item in dimms if _numeric_threshold(item.get("CapacityMiB")) not in (None, 0)]
+    disabled_events = [
+        event for event in events
+        if "memory device disabled" in str(event.get("event", "")).lower()
+        and str(event.get("direction", "")).lower().startswith("assert")
+    ]
+    disabled_slots = sorted({str(event.get("sensor", "")).split()[-1] for event in disabled_events})
+
+    def values(field: str) -> List[str]:
+        return sorted({str(item.get(field, "")).strip() for item in installed if str(item.get(field, "")).strip()})
+
+    manufacturers = [value for value in values("Manufacturer") if value.lower() not in {"oem", "unknown", "na"}]
+    part_numbers = values("PartNumber")
+    capacities = values("CapacityMiB")
+    speeds = values("OperatingSpeedMhz")
+    mixed_fields = []
+    if len(manufacturers) > 1:
+        mixed_fields.append("品牌")
+    if len(part_numbers) > 1:
+        mixed_fields.append("料号/型号")
+    if len(capacities) > 1:
+        mixed_fields.append("容量")
+    if len(speeds) > 1:
+        mixed_fields.append("运行频率")
+    return {
+        "installed_count": len(installed),
+        "valid_count": len(installed) in VALID_DIMM_COUNTS,
+        "valid_counts": list(VALID_DIMM_COUNTS),
+        "manufacturers": manufacturers,
+        "part_numbers": part_numbers,
+        "capacities_mib": capacities,
+        "operating_speeds_mhz": speeds,
+        "mixed_fields": mixed_fields,
+        "mixed": bool(mixed_fields),
+        "disabled_event_count": len(disabled_events),
+        "disabled_slots": disabled_slots,
+        "disabled_all_recovered": bool(disabled_events) and all(event.get("recovered") for event in disabled_events),
+        "host_uart_evidence": [
+            {"line_number": i, "line": line[:600]}
+            for i, line in enumerate(host_uart.splitlines(), 1)
+            if re.search(r"disable|\bPOR\b|population|training.*fail", line, re.I)
+        ][:30],
+    }
+
+
+def build_memory_findings(analysis: Dict[str, Any]) -> List[Dict[str, Any]]:
+    findings = []
+    slots = ", ".join(analysis["disabled_slots"]) or "未定位"
+    if analysis["disabled_event_count"]:
+        findings.append({
+            "rule_id": "MEM-TOPO-001",
+            "severity": "warning",
+            "title": "检测到内存被禁用记录",
+            "description": (
+                "SEL 存在 Memory Device Disabled。常见原因包括未按指定 DIMM 槽位顺序安装、"
+                "内存未插紧/接触不良，以及不同品牌、频率或容量混插；也需结合 MRC/ECC 记录排除 DIMM 本体故障。"
+            ),
+            "sensor": "Memory / DIMM topology",
+            "event": "Memory Device Disabled",
+            "count": analysis["disabled_event_count"],
+            "first_timestamp": "", "latest_timestamp": "", "record_ids": [],
+            "all_recovered": analysis.get("disabled_all_recovered", False), "current": False,
+            "status_label": "已记录恢复，仍需核对容量" if analysis.get("disabled_all_recovered") else "禁用记录，当前状态待核实",
+            "recommendation": (
+                f"关机断电后检查并重新插拔相关 DIMM（涉及槽位：{slots}）；按 DP2220 内存插槽规则重新布置。"
+                "整机内存数量应为 1、2、4、8、12、16、24 或 32 条，并优先使用同品牌、同料号、同容量、同频率内存。"
+                "先保存历史告警，检查 Logs/log/hostsystemuart 的 disable/POR/训练失败打印；"
+                "一条故障内存可能连带禁用同 CPU 的其他内存，不应逐槽直接换件。"
+                "跨 CPU 交叉 DIMM，故障随条则处理 DIMM，固定槽位则进一步检查 CPU/主板。"
+                "涉及插拔应迁移业务、关机并断开所有电源，采取防静电措施；调整后冷启动复测。"
+            ),
+            "source": "Runtime/ipmi_dump/sel.txt; Components/components_info.txt",
+            "evidence": f"Memory Device Disabled {analysis['disabled_event_count']} 次；涉及 {slots}",
+            "rule_reference": "DP2220 服务器维护宝典 V10，内存被禁用告警；告警清单 V09（禁用为 warning）",
+            "supporting_evidence": analysis.get("host_uart_evidence", []),
+        })
+    if not analysis["valid_count"] and analysis["installed_count"]:
+        findings.append({
+            "rule_id": "MEM-TOPO-002", "severity": "warning",
+            "title": f"当前仅识别到 {analysis['installed_count']} 条内存，不符合支持的数量组合",
+            "description": "当前识别数量不在 1、2、4、8、12、16、24、32 条范围内。识别数量不等于物理安装数量，可能是故障或资产不完整的结果，不能仅凭数量确认插法错误。",
+            "sensor": "DIMM Inventory", "event": "Unsupported recognized DIMM count", "count": 1,
+            "first_timestamp": "", "latest_timestamp": "", "record_ids": [], "all_recovered": False,
+            "current": True, "status_label": "识别数量异常，插法待核实",
+            "recommendation": "核对实际安装数量与 BMC/BIOS 识别数量，按对应数量的指定槽位图重新安装；重点检查缺失槽位并重新插拔。",
+            "source": "Components/components_info.txt",
+            "evidence": f"识别 {analysis['installed_count']} 条；允许数量 {', '.join(map(str, analysis['valid_counts']))}",
+        })
+    if analysis["mixed"]:
+        details = "、".join(analysis["mixed_fields"])
+        findings.append({
+            "rule_id": "MEM-MIX-001", "severity": "warning",
+            "title": f"检测到内存{details}不一致，存在混插风险",
+            "description": "混插可能导致训练降频、MRC 报错、部分 DIMM 被禁用或资产识别异常。Manufacturer 为 OEM 时以 PartNumber/容量/运行频率作为补充判断。",
+            "sensor": "DIMM Inventory", "event": "Mixed DIMM configuration", "count": 1,
+            "first_timestamp": "", "latest_timestamp": "", "record_ids": [], "all_recovered": False,
+            "current": True, "status_label": "当前混插风险",
+            "recommendation": "核对兼容性清单，统一内存品牌、料号、容量和频率；按 CPU 通道及指定槽位对称安装，调整后冷启动复测。",
+            "source": "Components/components_info.txt",
+            "evidence": f"料号={analysis['part_numbers']}；容量MiB={analysis['capacities_mib']}；频率MHz={analysis['operating_speeds_mhz']}",
+        })
+    return findings
+
+
+def build_inventory_findings(
+    component_tables: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    pcie_tables = [table for table in component_tables if table["label"].lower() == "pcie device info"]
+    controller_rows = [
+        row for table in component_tables if table["label"].lower() == "storage device info"
+        for row in table["rows"]
+        if re.search(r"megaraid|raidstorage|sas controller", f"{row.get('Name', '')} {row.get('Model', '')}", re.I)
+    ]
+    if not pcie_tables or any(table["rows"] for table in pcie_tables) or not controller_rows:
+        return []
+    return [{
+        "rule_id": "ASSET-PCIE-001", "severity": "warning",
+        "title": "PCIe 资产表为空，但存储控制器资产存在",
+        "description": "同一日志包存在 RAID/存储控制器资产，而 PCIE Device Info 表没有条目，提示 PCIe 资产采集或同步信息不完整。需对照 BIOS/OS 实际枚举结果定位。",
+        "sensor": "PCIe Inventory", "event": "Empty PCIe inventory with storage controller present",
+        "count": 1, "first_timestamp": "", "latest_timestamp": "", "record_ids": [],
+        "all_recovered": False, "current": True, "status_label": "当前资产信息不完整",
+        "recommendation": "对比 BIOS 和 OS PCIe 枚举、BMC 页面与 Redfish 资产，补采启动及资产同步日志；核对 BIOS/BMC 兼容版本。若 OS/BIOS 同样无法识别，再检查插接、Riser、槽位配置和供电。",
+        "source": "Components/components_info.txt",
+        "evidence": "PCIE Device Info=0 条；控制器=" + ", ".join(row.get("Model", row.get("Name", "")) for row in controller_rows),
+    }]
+
+
+def analyze_storage_events(
+    events: List[Dict[str, Any]], raid_context: Dict[str, Any]
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    _pair_recovery(events)
+    fault_events = [
+        event for event in events
+        if str(event.get("direction", "")).lower().startswith("assert")
+        and re.search(r"drive\s+fault|predictive\s+failure|disk.*(?:fault|fail)", f"{event.get('sensor', '')} {event.get('event', '')}", re.I)
+    ]
+    setting = raid_context.get("maintainpdfailhistory", "unknown")
+    analysis = {
+        "fault_event_count": len(fault_events),
+        "fault_slots": sorted({event.get("sensor", "") for event in fault_events}),
+        "broadcom_log_found": bool(raid_context.get("broadcom_log_found")),
+        "maintainpdfailhistory": setting,
+    }
+    if not fault_events:
+        return [], analysis
+    severity = "critical" if str(setting).lower() == "on" else "warning"
+    setting_text = "未在 BMC 日志中找到" if setting == "unknown" else str(setting)
+    finding = {
+        "rule_id": "DISK-RAID-001", "severity": severity,
+        "title": "检测到硬盘故障告警，需补充 Broadcom RAID 卡日志",
+        "description": (
+            "BMC SEL 只反映盘位故障状态，通常不包含 RAID 控制器的完整事件、介质错误、预测故障计数及阵列上下文，"
+            "不能仅凭 BMC 日志判定硬盘、背板、线缆或 RAID 卡根因。"
+        ),
+        "sensor": "Disk / Broadcom RAID", "event": "Drive fault requires controller evidence",
+        "count": len(fault_events), "first_timestamp": fault_events[0].get("timestamp", ""),
+        "latest_timestamp": fault_events[-1].get("timestamp", ""),
+        "record_ids": [event.get("record_id", "") for event in fault_events],
+        "all_recovered": all(event.get("recovered") for event in fault_events),
+        "current": str(setting).lower() == "on",
+        "status_label": "RAID 设置风险，需处理" if str(setting).lower() == "on" else "盘位故障记录，需补采 RAID 日志",
+        "recommendation": (
+            "请现场收集 Broadcom RAID 卡完整日志（含控制器事件、PD/VD 状态及错误计数），并检查 maintainpdfailhistory。"
+            "若该开关为 on，建议按变更流程改为 off；同时核对告警盘位、序列号、阵列状态、背板和 SAS 线缆，勿仅依据 BMC Drive Fault 直接换盘。"
+            "补采 SMART 及介质错误信息；Foreign/uBad 必须结合原阵列配置和数据恢复方案评估，"
+            "禁止仅为清告警直接 Clear Foreign、uBad 改 uGood、清 PreservedCache 或初始化/擦盘；先备份数据并由存储工程师确认。"
+        ),
+        "rule_reference": "DP2220 服务器维护宝典 V10，硬盘类问题；高危操作场景 V02，RAID 和硬盘误操作高风险项；maintainpdfailhistory 为 FAE 已确认规则",
+        "source": "Runtime/ipmi_dump/sel.txt; Broadcom RAID controller log",
+        "evidence": f"盘故障 Assert {len(fault_events)} 次；maintainpdfailhistory={setting_text}；Broadcom日志={'已发现' if analysis['broadcom_log_found'] else '未发现'}",
+    }
+    return [finding], analysis
+
+
 def build_operational_findings(
     bmc_version: str,
     serial_log: str,
     fsc_log: str,
     sensors: List[Dict[str, Any]],
-) -> Tuple[List[Dict[str, Any]], Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+    events: List[Dict[str, Any]] = None,
+    firmware: Dict[str, str] = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
     findings: List[Dict[str, Any]] = []
     sensor_monitor = analyze_sensor_monitor_crash(serial_log)
     redisdb = analyze_redisdb_crash(serial_log)
     fan = analyze_fan_state(sensors, serial_log, fsc_log, sensor_monitor)
+    ac_cpld = analyze_ac_input_cpld_risk(events or [], serial_log, firmware or {})
+
+    if ac_cpld["matched"]:
+        high_risk = ac_cpld["confidence"] in {"high", "confirmed"}
+        versions = ", ".join(f"{key}={value}" for key, value in ac_cpld["cpld_versions"].items()) or "未读取到"
+        symptoms = []
+        if ac_cpld["node_reset_count"]:
+            symptoms.append(f"节点启动/复位记录 {ac_cpld['node_reset_count']} 条")
+        if ac_cpld["management_abnormal"]:
+            symptoms.append(
+                f"IPMI 会话超时 {ac_cpld['session_timeout_count']} 条、传感器获取失败 {ac_cpld['sensor_failure_count']} 条"
+            )
+        if fan["current_full_speed"] or fan["explicit_log_hits"]:
+            symptoms.append("伴随风扇全速证据")
+        findings.append(
+            {
+                "rule_id": "BMC-POWER-001",
+                "severity": "critical" if high_risk else "warning",
+                "title": "AC 输入闪断并触发节点复位/CPLD 管理通道异常风险" if high_risk else "检测到 AC Lost，需排查输入闪断及 CPLD 版本",
+                "description": (
+                    "检测到 AC Lost 与节点复位、旧版 CPLD 及 IPMI 管理调用异常的组合证据。"
+                    "该场景可能因 AC 输入闪断触发 CPLD 的 AC Lost 处理，并使写保护流程卡住；"
+                    "BMC 前端页面可能仍可访问，但 IPMIMain 异常会导致正确账号密码也无法登录，并可能伴随风扇全速。"
+                    if high_risk else
+                    "检测到电源 AC Lost。现有证据尚不足以确认 CPLD 写保护卡住，需结合节点复位、BMC 登录和风扇状态复核。"
+                ),
+                "sensor": "AC Input / Mainboard CPLD / IPMIMain",
+                "event": "AC input transient correlated with node reset and BMC management abnormality",
+                "count": ac_cpld["ac_lost_count"],
+                "first_timestamp": ac_assertions[0].get("timestamp", "") if (ac_assertions := [event for event in (events or []) if "ac lost" in f"{event.get('sensor', '')} {event.get('event', '')}".lower() and str(event.get('direction', '')).lower().startswith('assert')]) else "",
+                "latest_timestamp": ac_assertions[-1].get("timestamp", "") if ac_assertions else "",
+                "record_ids": [event.get("record_id", "") for event in ac_assertions],
+                "all_recovered": False,
+                "current": high_risk,
+                "status_label": "高可信已知风险" if high_risk else "需现场复核",
+                "recommendation": (
+                    "检查机房 AC 输入、PDU 和电源线，确保服务器两路供电稳定且来自可靠供电路径；"
+                    f"将主板 CPLD 升级至 {CPLD_AC_LOST_SAFE_VERSION} 或更高版本。"
+                    "若已出现 BMC 登录失败或风扇全速，应按维护窗口处置 BMC/IPMIMain，并在升级后复测登录、IPMI/Redfish 和风扇控制。"
+                ),
+                "source": "Runtime/ipmi_dump/sel.txt; Components/firmware_info.txt; Logs/bmc_serial.log",
+                "evidence": (
+                    f"AC Lost {ac_cpld['ac_lost_count']} 次；CPLD {versions}；"
+                    + ("；".join(symptoms) if symptoms else "未检出管理异常伴随证据")
+                ),
+            }
+        )
 
     if version_less_than(bmc_version, BMC_IPMIMAIN_SAFE_VERSION):
         findings.append(
@@ -655,4 +1040,11 @@ def build_operational_findings(
                 "evidence": pwm_text or fan["explicit_log_hits"][-1],
             }
         )
-    return findings, fan, sensor_monitor, redisdb
+    for item in findings:
+        if "升级" in item.get("recommendation", ""):
+            item["operation_precautions"] = upgrade_precautions(bmc_version)
+            item["rule_reference"] = "FAE 已确认故障规则；操作前提参考 DP2220 服务器软件升级指导书 V20（2026-09-08）"
+        if item.get("rule_id") == "BMC-FAN-001":
+            item["operation_precautions"] = "DP2220 风扇不支持热插拔。任何插拔/更换须安排停机维护、断开所有电源并采取防静电措施；不可未经热设计确认强制降低转速。"
+            item["rule_reference"] = "DP2220 BMC 告警处理 V11，风扇告警；BMC 用户指南 V18，风扇控制模式"
+    return findings, fan, sensor_monitor, redisdb, ac_cpld

@@ -27,6 +27,16 @@ def analyze(source: Path, output_dir: Path) -> Dict[str, Any]:
                     bundles.append(bundle)
         if not bundles:
             detail = f"；{warnings[0]}" if warnings else ""
+            documents = sorted({
+                p.name for root in roots for p in root.rglob("*")
+                if p.is_file() and p.suffix.lower() in {".pptx", ".ppt", ".pdf", ".docx", ".xlsx"}
+            })
+            if documents:
+                detail += (
+                    "\n压缩包/目录中发现文档：" + "、".join(documents[:5])
+                    + "。故障分析 PPT、截图或维护文档不能替代原始 BMC 日志。"
+                    "\n请从 BMC 的一键日志收集页面导出完整日志包，或选择含 Components 和 Runtime/ipmi_dump（或 Logs）的已解压目录。"
+                )
             raise RuntimeError(
                 "未识别到 AMI BMC 日志：目录中既没有已解压日志，也没有可成功解压的支持包。" + detail
             )

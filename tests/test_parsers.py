@@ -3,6 +3,11 @@ import unittest
 from bmc_analyzer.parsers import parse_current_alarms, parse_pipe_tables, parse_sel, parse_sel_detail, parse_sensors
 from bmc_analyzer.rules import (
     analyze_fan_state,
+    analyze_ac_input_cpld_risk,
+    analyze_memory_configuration,
+    analyze_storage_events,
+    build_memory_findings,
+    build_inventory_findings,
     analyze_redisdb_crash,
     analyze_sensor_monitor_crash,
     build_findings,
@@ -13,6 +18,36 @@ from bmc_analyzer.rules import (
 
 
 class ParserTests(unittest.TestCase):
+    def test_case_signatures_preserve_assertion_and_recovery_evidence(self):
+        text = """1 | 08/17/2026 | 11:29:18 | Platform Alert SSL_Cert_Expiry | Platform generated SNMP trap, OEM format | Asserted
+2 | 08/17/2026 | 13:24:31 | Platform Alert SSL_Cert_Expiry | Platform generated SNMP trap, OEM format | Deasserted
+3 | 08/11/2026 | 23:49:44 | Memory DIMM050 | Correctable ECC logging limit reached | Asserted
+4 | 08/12/2026 | 00:25:33 | Memory DIMM050 | Correctable ECC logging limit reached | Asserted
+5 | 04/30/2026 | 13:00:00 | Temperature Inlet_Temp | Upper Critical going high | Asserted
+6 | 04/30/2026 | 14:17:45 | Temperature Inlet_Temp | Upper Critical going high | Deasserted
+7 | 05/18/2026 | 05:31:55 | Watchdog2 Watchdog2 | Power cycle | Asserted
+8 | 05/18/2026 | 05:31:55 | Watchdog2 Watchdog2 | Power cycle | Deasserted
+9 | 04/30/2026 | 12:00:00 | Critical Interrupt | Bus Fatal Error | Asserted
+"""
+        findings = build_findings(parse_sel(text)["events"], [], {})
+        rules = {item["rule_id"]: item for item in findings}
+        self.assertTrue(rules["BMC-CERT-001"]["all_recovered"])
+        self.assertFalse(rules["BMC-CERT-001"]["current"])
+        self.assertEqual(rules["MEM-ECC-001"]["count"], 2)
+        self.assertEqual(rules["MEM-ECC-001"]["record_ids"], ["3", "4"])
+        self.assertTrue(rules["THERMAL-001"]["all_recovered"])
+        self.assertTrue(rules["RESET-WDT-001"]["all_recovered"])
+        self.assertEqual(rules["PCIE-BUS-001"]["severity"], "critical")
+
+    def test_asset_gap_requires_empty_table_and_controller_evidence(self):
+        empty = {"label": "PCIE Device Info", "rows": []}
+        controller = {"label": "Storage Device Info", "rows": [{"Name": "RAIDStorage0", "Model": "MegaRAID 9560-8i"}]}
+        self.assertEqual(build_inventory_findings([empty, controller])[0]["rule_id"], "ASSET-PCIE-001")
+        self.assertEqual(build_inventory_findings([empty]), [])
+        self.assertEqual(build_inventory_findings([controller]), [])
+        present = {"label": "PCIE Device Info", "rows": [{"Name": "SLOT_03"}]}
+        self.assertEqual(build_inventory_findings([present, controller]), [])
+
     def test_pipe_table(self):
         text = """CPU Info
 | ID | Model | TotalCores |
@@ -90,7 +125,7 @@ ipmitool sel elist
         self.assertEqual(result["recovered_count"], 3)
         self.assertEqual(result["unrecovered_count"], 0)
         self.assertEqual(result["max_crashes_before_recovery"], 3)
-        findings, _, _, _ = build_operational_findings("41.16.62", serial, "", [])
+        findings, _, _, _, _ = build_operational_findings("41.16.62", serial, "", [])
         process_finding = next(item for item in findings if item["rule_id"] == "BMC-PROC-002")
         self.assertEqual(process_finding["severity"], "info")
 
@@ -110,7 +145,7 @@ ipmitool sel elist
         result = analyze_redisdb_crash(serial)
         self.assertEqual(result["reset_count"], 1)
         self.assertEqual(result["unreset_count"], 0)
-        findings, _, _, _ = build_operational_findings("41.16.57", serial, "", [])
+        findings, _, _, _, _ = build_operational_findings("41.16.57", serial, "", [])
         finding = next(item for item in findings if item["rule_id"] == "BMC-PROC-003")
         self.assertEqual(finding["severity"], "warning")
         self.assertEqual(finding["status_label"], "已复位，仍须整改")
@@ -122,7 +157,7 @@ ipmitool sel elist
 """
         result = analyze_redisdb_crash(serial)
         self.assertEqual(result["unreset_count"], 1)
-        findings, _, _, _ = build_operational_findings("41.16.57", serial, "", [])
+        findings, _, _, _, _ = build_operational_findings("41.16.57", serial, "", [])
         finding = next(item for item in findings if item["rule_id"] == "BMC-PROC-003")
         self.assertEqual(finding["severity"], "critical")
         self.assertEqual(finding["status_label"], "未复位，严重风险")
@@ -149,11 +184,65 @@ ipmitool sel elist
         self.assertEqual(result["status"], "unknown")
 
     def test_low_bmc_version_finding(self):
-        findings, fan, process, redisdb = build_operational_findings("41.16.57", "", "", [])
+        findings, fan, process, redisdb, ac_cpld = build_operational_findings("41.16.57", "", "", [])
         self.assertEqual(findings[0]["rule_id"], "BMC-FW-001")
         self.assertEqual(fan["status"], "unknown")
         self.assertEqual(process["count"], 0)
         self.assertEqual(redisdb["count"], 0)
+        self.assertFalse(ac_cpld["matched"])
+
+    def test_ac_lost_old_cpld_reset_and_ipmi_timeout_is_high_risk(self):
+        events = [
+            {"sensor": "PSU1_Status", "event": "Power Supply AC lost", "direction": "Asserted", "timestamp": "09/19/2026 10:00:00", "record_id": "10"},
+            {"sensor": "SysRestart", "event": "Initiated by warm reset", "direction": "Asserted", "timestamp": "09/19/2026 10:00:20", "record_id": "11"},
+        ]
+        serial = "\n".join(["Attempt to send command on unstarted session. The socket may have possible timed out"] * 6)
+        firmware = {"MB CPLD1 Version": "2.1.4", "MB CPLD2 Version": "2.1.3"}
+        result = analyze_ac_input_cpld_risk(events, serial, firmware)
+        self.assertEqual(result["confidence"], "high")
+        findings, _, _, _, _ = build_operational_findings("41.16.57", serial, "", [], events, firmware)
+        finding = next(item for item in findings if item["rule_id"] == "BMC-POWER-001")
+        self.assertEqual(finding["severity"], "critical")
+        self.assertIn("2.1.5", finding["recommendation"])
+
+    def test_ac_lost_without_correlated_evidence_does_not_trigger_special_rule(self):
+        events = [{"sensor": "PSU1_Status", "event": "Power Supply AC lost", "direction": "Asserted", "timestamp": "", "record_id": "1"}]
+        findings, _, _, _, _ = build_operational_findings("41.16.62", "", "", [], events, {"MB CPLD1 Version": "2.1.5"})
+        self.assertFalse(any(item.get("rule_id") == "BMC-POWER-001" for item in findings))
+
+    def test_memory_mixed_and_unsupported_count(self):
+        dimms = [
+            {"DeviceLocator": f"DIMM{i:03d}", "CapacityMiB": "65536", "Manufacturer": "OEM", "PartNumber": "MODEL-A", "OperatingSpeedMhz": "4800"}
+            for i in range(13)
+        ]
+        dimms[-1]["PartNumber"] = "MODEL-B"
+        analysis = analyze_memory_configuration(dimms, [])
+        self.assertFalse(analysis["valid_count"])
+        self.assertTrue(analysis["mixed"])
+        rule_ids = {item["rule_id"] for item in build_memory_findings(analysis)}
+        self.assertEqual(rule_ids, {"MEM-TOPO-002", "MEM-MIX-001"})
+
+    def test_memory_disabled_event_uses_document_warning_without_claiming_current(self):
+        events = [{"sensor": "Memory DIMM050", "event": "Memory Device Disabled", "direction": "Asserted"}]
+        analysis = analyze_memory_configuration([], events)
+        finding = build_memory_findings(analysis)[0]
+        self.assertEqual(finding["rule_id"], "MEM-TOPO-001")
+        self.assertEqual(finding["severity"], "warning")
+        self.assertFalse(finding["current"])
+        self.assertIn("DIMM050", finding["recommendation"])
+
+    def test_disk_fault_requests_broadcom_log_and_setting_check(self):
+        events = [{"sensor": "DISK11_Status", "event": "Drive Fault", "direction": "Asserted", "timestamp": "2026-01-01", "record_id": "55"}]
+        findings, analysis = analyze_storage_events(events, {"broadcom_log_found": False, "maintainpdfailhistory": "unknown"})
+        self.assertEqual(findings[0]["rule_id"], "DISK-RAID-001")
+        self.assertIn("Broadcom", findings[0]["recommendation"])
+        self.assertIn("maintainpdfailhistory", findings[0]["recommendation"])
+        self.assertFalse(analysis["broadcom_log_found"])
+
+    def test_maintain_pd_fail_history_on_is_critical(self):
+        events = [{"sensor": "DISK4_Status", "event": "Drive Fault", "direction": "Asserted", "timestamp": "", "record_id": "1"}]
+        findings, _ = analyze_storage_events(events, {"broadcom_log_found": True, "maintainpdfailhistory": "on"})
+        self.assertEqual(findings[0]["severity"], "critical")
 
 
 if __name__ == "__main__":
