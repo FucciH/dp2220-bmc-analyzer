@@ -2,9 +2,14 @@
 
 面向现网维护与 FAE 场景的本地离线分析工具。当前版本基于真实 DP2220 / AMI 日志样本开发，可自动读取单台日志，也可从一个工单压缩包中发现并分别分析多台服务器。
 
-## 当前能力（v0.3）
+## 当前能力（v0.4.0）
 
-- 支持目录、`tar`、`tar.gz`、`tgz`、`zip`、`rar`、`7z`；自动展开工单包内的嵌套 BMC 日志。
+- 支持目录、`tar`、`tar.gz`、`tgz`、`zip`、`rar`、`7z`，以及实际包含 TAR 的 `.gz`；自动展开工单包内的嵌套 BMC 日志，默认最多 6 层。普通资产 JSON 的 gzip 不当作日志包。
+- 批量目录逐工单隔离处理：个别包失败不终止整批；同序列号的多次采集分别保存，避免报告覆盖。汇总页分别统计输入、快照和非空序列号，并列出缺原始日志的附件。
+- 补读 `.log` / 无扩展名 / `.txt` 的 BIOS 串口；识别明确 DIMM Disabled、Rank Disabled、训练失败，排除通用 Setup 页面和无关 Disable 打印。
+- 对比 BIOS 固件版本和 Redfish 资产缓存、同槽位 DIMM 字段；发现不同来源差异时提示核对同步及采集时序，不直接判硬件损坏。
+- 读取 BMC meminfo、进程 RSS/VSZ、可写分区和内核 OOM；展示占用最高的进程。低可用内存 / 单进程高 RSS 是工程关注信号，单次采集不直接判泄漏；只读固件分区 100% 不误报。
+- 每份报告增加工单取证计划。文件名或输入的故障描述仅选择内存、存储、AC/PSU、风扇、网络、复位、资产、PXE、安全等取证方向，不作为根因证据。
 - 提取型号、序列号、UUID、BIOS/BMC 版本、BMC IP/MAC、CPU、内存、PCIe、NVMe/存储与 FRU。
 - 读取传感器当前值，汇总温度、风扇与异常状态。
 - 解析 SEL，过滤在位/启动等噪声事件，合并 Assert/Deassert，生成关键故障链。
@@ -13,7 +18,7 @@
 - 检查完整 BMC 版本；低于 `41.16.62` 时提示 IPMIMain 内存泄漏及超融合上层 OS 风险。
 - 检查 `bmc_serial.log` 中 SensorMonitor 段错误，并与 AMI 的 `BMC or IPMI reboot OK`/明确复位标记组成恢复周期：恢复后无复发按低风险历史事件展示，频繁自恢复按警告展示，最后一次仍未恢复才按严重风险展示。
 - 检查 `RedisDBTask received SIGSEGV` 已知问题：后续 `2000-` 时间戳视为 BMC 已复位，但仍列为必须升级的整改项；未见复位则列为严重风险。受影响版本为 `41.16.4x` 至 `41.16.61`，处理建议统一为升级至 `41.16.62`（V62）或以上。
-- 关联检查 AC 输入闪断、节点复位、旧版 CPLD 与 IPMIMain/IPMI 调用异常；命中后建议检查双路供电，并将主板 CPLD 升级至 `2.1.5` 或更高版本。
+- 关联检查 AC 输入闪断、节点复位、旧版 CPLD 与 IPMIMain/IPMI 调用异常；仅可靠时间窗口内的组合证据提升风险可信度，历史超时或 2000 年未同步时钟不强关联。命中后建议检查双路供电，并将主板 CPLD 升级至 `2.1.5` 或更高版本，最终核对固件配套矩阵。
 - 通过全体风扇 PWM（≥95%）和 FSC 日志判断全速状态，关联过温、风扇失效、SensorMonitor/IPMIMain、传感器通信及高性能策略等可能场景。
 - 检查 DIMM 数量、料号、容量、频率及 Memory Device Disabled：数量应为 1、2、4、8、12、16、24 或 32 条，并提示按指定槽位重新安装、排查混插和接触不良。
 - 盘故障告警会提示补采 Broadcom RAID 卡完整日志，并检查 `maintainpdfailhistory`；若为 `on`，建议按变更流程改为 `off`。
@@ -70,6 +75,8 @@ ZIP/TAR 无需其他解压软件；RAR/7z 需要本机安装 7-Zip，程序会�
 ```bash
 python3 -m bmc_analyzer.cli "/path/to/bmc-log.rar" --open
 python3 -m bmc_analyzer.cli "/path/to/unpacked-log" -o output/my-case
+python3 -m bmc_analyzer.cli "/path/to/case-folder" -o output/batch
+python3 -m bmc_analyzer.cli "/path/to/bmc-log.rar" --issue "OS eth1 丢包，发生于 14:20"
 ```
 
 运行测试：
@@ -81,6 +88,10 @@ python3 -m unittest discover -s tests -v
 ## 报告研判边界
 
 工具会区分“当前告警”“已记录恢复事件”和“历史事件/未见配对恢复”。SEL 中没有 Deassert 并不等于故障当前仍存在；最终结论仍需结合 `curAlarm.log`、传感器值、业务现象和现场复现。BAFI 的 Replace CPU 等建议应按厂商流程交叉检查 CPU、插槽、主板供电及固件后执行。
+
+当前严重风险标签只由当前严重规则或严重传感器状态支持；严重历史事件仍保留其事件等级，但不单独将设备标为当前严重风险。当前告警用 SEL Record ID 对齐具体传感器，避免一个 DIMM 的告警影响所有同描述 DIMM。无法对齐时保留原始告警，不猜测槽位。
+
+工程阈值：BMC MemAvailable/MemTotal <10% 关注、<3% 严重；单进程 RSS/MemTotal ≥50% 关注；可写分区 ≥90% 关注。这些不是厂商认证故障阈值，不用于自动更换部件。内核 OOM 记录可以确认发生过内存耗尽，不能单独确认泄漏或业务故障根因。Mmc0p1_Usage 等是 BMC 存储分区，不是主机 DIMM，也不是 MEM_Utilization。
 
 风扇全速优先以所有可读 `Fan*_PWM` 均达到 95% 为当前证据。常见触发场景包括温度保护、单风扇故障后的冗余补偿、SensorMonitor/IPMIMain 或传感器通信异常后的 Fail-safe、BMC 启动/复位期间的暂态，以及人工高性能策略。仅有高 RPM、但没有 PWM 或机型额定转速时，不直接判定全速，以降低误报。
 

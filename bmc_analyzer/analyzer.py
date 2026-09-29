@@ -24,6 +24,8 @@ from .rules import (
     build_memory_findings,
     build_operational_findings,
 )
+from .diagnostics import read_uart, read_inventory, asset_evidence, runtime_evidence, uart_findings
+from .triage import build_triage
 
 
 def _tables_named(tables: List[Dict[str, Any]], label: str) -> List[Dict[str, Any]]:
@@ -45,7 +47,7 @@ def _bundle_time(name: str) -> str:
     return f"{date[:4]}-{date[4:6]}-{date[6:]} {time[:2]}:{time[2:]}"
 
 
-def analyze_bundle(root: Path) -> Dict[str, Any]:
+def analyze_bundle(root: Path, issue: str = "") -> Dict[str, Any]:
     components_dir = root / "Components"
     runtime_dir = root / "Runtime" / "ipmi_dump"
     logs_dir = root / "Logs" / "log"
@@ -57,7 +59,7 @@ def analyze_bundle(root: Path) -> Dict[str, Any]:
     sensors = parse_sensors(read_text(runtime_dir / "sensor.txt"))
     sel = parse_sel(read_text(runtime_dir / "sel.txt"))
     detail = parse_sel_detail(read_text(runtime_dir / "sel_detail.txt"))
-    current_alarms = parse_current_alarms(read_text(logs_dir / "curAlarm.log"), detail)
+    current_alarms = parse_current_alarms(read_text(logs_dir / "curAlarm.log"), detail, sel["events"])
     bafi = find_bafi(root)
 
     baseboard_tables = _tables_named(component_tables, "Baseboard Info")
@@ -93,8 +95,15 @@ def analyze_bundle(root: Path) -> Dict[str, Any]:
     dimms = dimm_tables[0]["rows"] if dimm_tables else []
     installed_dimms = [row for row in dimms if _to_int(row.get("CapacityMiB")) > 0]
     memory_gib = sum(_to_int(row.get("CapacityMiB")) for row in installed_dimms) / 1024
-    memory_analysis = analyze_memory_configuration(dimms, sel["events"], read_text(logs_dir / "hostsystemuart"))
+    host_uart, uart_source = read_uart(root)
+    memory_analysis = analyze_memory_configuration(dimms, sel["events"], host_uart)
     findings.extend(build_memory_findings(memory_analysis))
+    findings.extend(uart_findings(host_uart, uart_source))
+    cached_inventory, asset_source, asset_note = read_inventory(root)
+    asset_findings, asset_analysis = asset_evidence(cached_inventory, dimms, firmware, asset_source)
+    findings.extend(asset_findings)
+    runtime_findings, runtime_analysis = runtime_evidence(root)
+    findings.extend(runtime_findings)
 
     storage = []
     for table in _tables_named(component_tables, "Storage Device Info"):
@@ -130,9 +139,10 @@ def analyze_bundle(root: Path) -> Dict[str, Any]:
 
     critical_count = sum(1 for finding in findings if finding["severity"] == "critical")
     warning_count = sum(1 for finding in findings if finding["severity"] == "warning")
-    if current_alarms or critical_count:
+    current_critical_count = sum(1 for f in findings if f["severity"] == "critical" and f.get("current"))
+    if current_critical_count or any(s["status"].lower() in {"cr", "nr"} for s in sensor_anomalies):
         health = "critical"
-    elif warning_count or sensor_anomalies:
+    elif current_alarms or critical_count or warning_count or sensor_anomalies:
         health = "warning"
     else:
         health = "normal"
@@ -152,8 +162,8 @@ def analyze_bundle(root: Path) -> Dict[str, Any]:
         "Logs/log/hostsystemuart",
     ]
 
-    return {
-        "schema_version": "1.0",
+    report = {
+        "schema_version": "1.1",
         "bundle_name": root.name,
         "collection_time": _bundle_time(root.name),
         "health": health,
@@ -173,7 +183,9 @@ def analyze_bundle(root: Path) -> Dict[str, Any]:
             "network": network,
             "pcie": pcie,
             "fru": fru,
+            "asset_analysis": asset_analysis,
         },
+        "runtime_analysis": runtime_analysis,
         "sensors": {
             "all": sensors,
             "anomalies": sensor_anomalies,
@@ -197,12 +209,16 @@ def analyze_bundle(root: Path) -> Dict[str, Any]:
         "findings": findings,
         "summary": {
             "critical_count": critical_count,
+            "current_critical_count": current_critical_count,
             "warning_count": warning_count,
             "current_alarm_count": len(current_alarms),
             "sensor_anomaly_count": len(sensor_anomalies),
         },
-        "source_files": source_files,
+        "source_files": [p for p in source_files + [uart_source, asset_source, "Runtime/rtos_dump/meminfo", "Runtime/rtos_dump/ps_info.log"] if p and (root / p).is_file()],
+        "data_quality": {"notes": [asset_note] if asset_note else [], "missing_core_files": [p for p in source_files[:7] if not (root / p).is_file()]},
     }
+    report["triage"] = build_triage(issue, report)
+    return report
 
 
 def item_unit(sensor: Dict[str, Any]) -> str:

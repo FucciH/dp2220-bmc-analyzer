@@ -89,6 +89,12 @@ def recommendation(sensor: str, event: str) -> str:
         return "核对 BMC 时间/NTP、证书有效期及升级前版本和配置保留记录。用户指南指出从 V50 及之前跨到 V50 之后时保留旧认证配置可能产生有效期告警（最大支持 10 年）；不能仅凭 SEL 确认此原因。确实到期则更新有效证书；涉及重新升级时先核对升级指导书的版本约束，勿直接沿用维护宝典的网络保留选项。"
     if "log almost full" in content:
         return "先导出并保留完整 SEL，再核对日志容量和覆盖策略；检查重复事件来源，避免关键故障证据被覆盖。"
+    if name in {"mem_utilization", "cpu_utilization"}:
+        return "这是 BMC 自身资源利用率记录，不是主机 DIMM 容量或 OS CPU 告警。对齐串口时间与 BMC 复位，核对当前 meminfo/进程 RSS、CPU/线程及管理接口负载；单个历史越限或进程 VSZ 不能确诊泄漏。受影响低版本按已知问题升级整改，保留故障前后连续运行态数据。"
+    if "drive fault" in content or "predictive failure" in content:
+        return "按告警盘位收集 Broadcom RAID 控制器完整事件和 PD/VD 状态，核对盘序列号、介质错误、背板及 SAS 线缆；检查 maintainpdfailhistory，on 按变更流程改 off。BMC SEL 不能直接定位盘本体根因，禁止为清告警初始化或 Clear Foreign。"
+    if "bus non-fatal error" in content or "bus correctable error" in content:
+        return "对齐 OS PCIe AER、BIOS 串口与 SEL，定位 BDF/上游链路、Riser 和设备驱动固件；关注持续计数和业务影响，单个可纠错/非致命事件不直接要求换件。"
     if "bus fatal error" in content:
         return "导出同时间 CPU Crashdump/BAFI、BIOS 和 OS PCIe AER/MCE 日志，定位首错设备与总线路径；核查相关 PCIe 卡、Riser、连接及固件兼容性。"
     if "correctable ecc logging limit reached" in content:
@@ -179,9 +185,10 @@ def build_findings(
     events: List[Dict[str, Any]], current_alarms: Iterable[Dict[str, str]], bafi: Dict[str, Any]
 ) -> List[Dict[str, Any]]:
     _pair_recovery(events)
-    current_descriptions = {
-        alarm.get("description", "").lower() for alarm in current_alarms if alarm.get("description")
-    }
+    alarms = list(current_alarms)
+    description_sensors = {}
+    for e in events:
+        description_sensors.setdefault(e["event"].lower(), set()).add(e["sensor"])
     grouped: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for event in events:
         if not event["direction"].lower().startswith("assert"):
@@ -217,7 +224,9 @@ def build_findings(
         item["latest_timestamp"] = event["timestamp"]
         item["record_ids"].append(event["record_id"])
         item["all_recovered"] = item["all_recovered"] and bool(event.get("recovered"))
-        if event["event"].lower() in current_descriptions:
+        if any(a.get("description", "").lower() == event["event"].lower() and
+               (a.get("sensor") == event["sensor"] if a.get("sensor") else len(description_sensors[event["event"].lower()]) == 1)
+               for a in alarms):
             item["current"] = True
 
     findings = list(grouped.values())
@@ -590,17 +599,44 @@ def analyze_ac_input_cpld_risk(
     )
     sensor_failure = re.compile(r"Error in Getting Num of Sensor", re.IGNORECASE)
     write_protect_hang = re.compile(
-        r"(?:CPLD.{0,80}(?:write.?protect|hang|timeout|fail)|(?:write.?protect|hang).{0,80}CPLD)",
-        re.IGNORECASE,
+        r"CPLD.{0,80}write.?protect.{0,80}(?:hang|timeout|stuck|fail)", re.IGNORECASE
     )
-    session_hits = session_timeout.findall(serial_log)
-    sensor_hits = sensor_failure.findall(serial_log)
+    session_hits = [line for line in serial_log.splitlines() if session_timeout.search(line)]
+    sensor_hits = [line for line in serial_log.splitlines() if sensor_failure.search(line)]
     direct_hits = [line.strip()[:800] for line in serial_log.splitlines() if write_protect_hang.search(line)]
     management_abnormal = len(session_hits) >= 5 or len(sensor_hits) >= 5 or bool(direct_hits)
 
-    if direct_hits:
-        confidence = "confirmed"
-    elif ac_assertions and reset_events and old_cpld and management_abnormal:
+    def event_time(value):
+        try:
+            result = datetime.strptime(value, '%m/%d/%Y %H:%M:%S')
+            return result if result.year > 2000 else None
+        except (ValueError, TypeError):
+            return None
+
+    def serial_time(line):
+        match = re.search(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?', line)
+        if not match:
+            return None
+        try:
+            result = datetime.fromisoformat(match.group().replace('Z', '+00:00')).replace(tzinfo=None)
+            return result if result.year > 2000 else None
+        except ValueError:
+            return None
+
+    correlated = []
+    timed_abnormal = [(serial_time(line), line) for line in session_hits + sensor_hits]
+    for ac in ac_assertions:
+        start = event_time(ac.get('timestamp'))
+        if start is None:
+            continue
+        resets = [event for event in reset_events if (moment := event_time(event.get('timestamp'))) is not None and 0 <= (moment-start).total_seconds() <= 180]
+        abnormal = [line for moment,line in timed_abnormal if moment is not None and 0 <= (moment-start).total_seconds() <= 600]
+        if resets:
+            correlated.append({'ac_timestamp': ac.get('timestamp'), 'reset_timestamp': resets[0].get('timestamp'), 'management_hits_in_window': len(abnormal), 'management_evidence': abnormal[:3]})
+    correlated_abnormal = any(item['management_hits_in_window'] >= 5 for item in correlated)
+    if direct_hits and ac_assertions:
+        confidence = "direct"
+    elif correlated_abnormal and old_cpld:
         confidence = "high"
     elif ac_assertions and (reset_events or old_cpld):
         confidence = "medium"
@@ -618,6 +654,9 @@ def analyze_ac_input_cpld_risk(
         "sensor_failure_count": len(sensor_hits),
         "direct_write_protect_hits": direct_hits,
         "management_abnormal": management_abnormal,
+        "correlated_windows": correlated,
+        "correlated_management_abnormal": correlated_abnormal,
+        "time_correlation_note": "按导出本地时间近似关联 AC 后 3 分钟节点启动、10 分钟管理异常；需现场核对 SEL 与串口时区。无可靠时间则不提升可信度。",
     }
 
 
@@ -665,7 +704,7 @@ def analyze_memory_configuration(
         "host_uart_evidence": [
             {"line_number": i, "line": line[:600]}
             for i, line in enumerate(host_uart.splitlines(), 1)
-            if re.search(r"disable|\bPOR\b|population|training.*fail", line, re.I)
+            if re.search(r"\bDIMM\s*(?:DIMM)?[01][0-7][01].*(?:disabled|training.*fail)|\bPOR\b.*(?:error|fail)|population.*(?:error|fail)|\bMRC\b.*training.*fail", line, re.I)
         ][:30],
     }
 
@@ -815,7 +854,7 @@ def build_operational_findings(
     ac_cpld = analyze_ac_input_cpld_risk(events or [], serial_log, firmware or {})
 
     if ac_cpld["matched"]:
-        high_risk = ac_cpld["confidence"] in {"high", "confirmed"}
+        high_risk = ac_cpld["confidence"] in {"high", "direct"}
         versions = ", ".join(f"{key}={value}" for key, value in ac_cpld["cpld_versions"].items()) or "未读取到"
         symptoms = []
         if ac_cpld["node_reset_count"]:
@@ -830,7 +869,7 @@ def build_operational_findings(
             {
                 "rule_id": "BMC-POWER-001",
                 "severity": "critical" if high_risk else "warning",
-                "title": "AC 输入闪断并触发节点复位/CPLD 管理通道异常风险" if high_risk else "检测到 AC Lost，需排查输入闪断及 CPLD 版本",
+                "title": "AC Lost 与管理异常的关联证据，需核查 CPLD 已知风险" if high_risk else "检测到 AC Lost，需排查输入闪断及 CPLD 版本",
                 "description": (
                     "检测到 AC Lost 与节点复位、旧版 CPLD 及 IPMI 管理调用异常的组合证据。"
                     "该场景可能因 AC 输入闪断触发 CPLD 的 AC Lost 处理，并使写保护流程卡住；"
@@ -845,8 +884,8 @@ def build_operational_findings(
                 "latest_timestamp": ac_assertions[-1].get("timestamp", "") if ac_assertions else "",
                 "record_ids": [event.get("record_id", "") for event in ac_assertions],
                 "all_recovered": False,
-                "current": high_risk,
-                "status_label": "高可信已知风险" if high_risk else "需现场复核",
+                "current": False,
+                "status_label": "时间关联风险，当前状态待核实" if high_risk else "历史 AC 记录，待核实关联",
                 "recommendation": (
                     "检查机房 AC 输入、PDU 和电源线，确保服务器两路供电稳定且来自可靠供电路径；"
                     f"将主板 CPLD 升级至 {CPLD_AC_LOST_SAFE_VERSION} 或更高版本。"
@@ -854,7 +893,8 @@ def build_operational_findings(
                 ),
                 "source": "Runtime/ipmi_dump/sel.txt; Components/firmware_info.txt; Logs/bmc_serial.log",
                 "evidence": (
-                    f"AC Lost {ac_cpld['ac_lost_count']} 次；CPLD {versions}；"
+                    f"AC Lost {ac_cpld['ac_lost_count']} 次；CPLD {versions}；同窗节点启动 {len(ac_cpld['correlated_windows'])} 组；"
+                    "跨时间历史记录不能用于确认同一次故障。"
                     + ("；".join(symptoms) if symptoms else "未检出管理异常伴随证据")
                 ),
             }

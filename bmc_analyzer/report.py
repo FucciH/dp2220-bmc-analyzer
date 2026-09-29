@@ -5,9 +5,10 @@ import json
 import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
+from . import __version__
 
 
-HEALTH_LABELS = {"critical": "发现严重故障", "warning": "发现需关注项", "normal": "未发现明确故障"}
+HEALTH_LABELS = {"critical": "当前存在严重风险证据", "warning": "发现历史事件 / 需关注项", "normal": "样本未命中明确故障（非健康保证）"}
 SEVERITY_LABELS = {"critical": "严重", "warning": "告警", "info": "信息"}
 FAN_STATUS_LABELS = {"full_speed": "当前全速", "elevated": "当前高转速", "normal": "当前正常", "unknown": "无法判断"}
 
@@ -131,6 +132,12 @@ def render_report(report: Dict[str, Any]) -> str:
     top_temp = report["sensors"]["top_temperatures"][0] if report["sensors"]["top_temperatures"] else None
     temp_value = f"{top_temp['reading']:g} °C · {top_temp['name']}" if top_temp else "-"
     clock_warning = ""
+    triage = report.get('triage', {})
+    triage_html = '<p class="meta">' + h(triage.get('basis', '')) + '</p>'
+    triage_html += '<p>工单线索：' + h(triage.get('issue') or '未提供') + '</p>'
+    triage_html += ''.join('<p>'+h(o)+'</p>' for o in triage.get('observations', []))
+    triage_html += ''.join('<h3>'+h(p['title'])+'</h3><p>'+h(p['next_steps'])+'</p><p class="meta">'+h(p['precautions'])+'</p>' for p in triage.get('plans', []))
+    triage_html += '<p class="meta">'+h(triage.get('conclusion_limit', ''))+'</p>'
     if report["sel"]["invalid_time_count"]:
         clock_warning = f'<div class="notice">数据质量提示：SEL 中有 {report["sel"]["invalid_time_count"]} 条时间为 01/01/2000，通常来自 BMC 时钟尚未同步。事件顺序仍按 Record ID 保留。</div>'
     return f'''<!doctype html>
@@ -151,7 +158,7 @@ details{{border-top:1px solid var(--line);padding:14px 0}} details:first-of-type
 .timeline{{list-style:none;padding:0;margin:0}} .timeline li{{display:grid;grid-template-columns:170px 1fr;gap:18px;padding:10px 0;border-bottom:1px solid var(--line)}} .timeline time{{color:var(--muted);font-variant-numeric:tabular-nums}} .timeline span{{margin-left:12px}} .timeline em{{float:right;color:var(--muted);font-style:normal}}
 footer{{color:var(--muted);text-align:center;margin-top:28px}} @media(max-width:800px){{.hero{{display:block}}.health{{display:inline-block;margin-top:12px}}.metrics,.facts{{grid-template-columns:repeat(2,1fr)}}.findings{{grid-template-columns:1fr}}.timeline li{{grid-template-columns:1fr;gap:2px}}}} @media print{{body{{background:#fff;color:#111}}.shell{{max-width:none}}.panel,.metric,.finding,.fact{{background:#fff;border-color:#bbb}}.subtitle,.meta,.evidence,.empty,.fact span{{color:#555}}details{{break-inside:avoid}}}}
 </style></head><body><main class="shell">
-<header class="hero"><div><div class="eyebrow">DP2220 · AMI BMC Analyzer v0.3</div><h1>BMC 日志分析报告</h1><div class="subtitle">{h(report['bundle_name'])} · 采集时间 {h(report['collection_time'] or '未知')}</div></div><div class="health {h(health)}">{h(HEALTH_LABELS[health])}</div></header>
+<header class="hero"><div><div class="eyebrow">DP2220 · AMI BMC Analyzer v{h(__version__)}</div><h1>BMC 日志分析报告</h1><div class="subtitle">{h(report['bundle_name'])} · 采集时间 {h(report['collection_time'] or '未知')}</div></div><div class="health {h(health)}">{h(HEALTH_LABELS[health])}</div></header>
 <section class="metrics"><div class="metric"><strong>{summary['current_alarm_count']}</strong><span>当前告警</span></div><div class="metric"><strong>{summary['critical_count']}</strong><span>严重发现</span></div><div class="metric"><strong>{summary['warning_count']}</strong><span>需关注项</span></div><div class="metric"><strong>{report['sel']['event_count']}</strong><span>SEL 事件</span></div></section>
 <section class="panel diagnosis"><h2>研判结论</h2><p>{_diagnosis(report)}</p></section>{clock_warning}
 <section class="panel"><h2>设备基本信息</h2><div class="facts">
@@ -160,6 +167,7 @@ footer{{color:var(--muted);text-align:center;margin-top:28px}} @media(max-width:
 <div class="fact"><span>存储设备</span><strong>{h(inventory['storage_count'])}</strong></div><div class="fact"><span>BMC 地址</span><strong>{h(', '.join(ips) or '-')}</strong></div><div class="fact"><span>电源状态</span><strong>{h(system.get('PowerState','-'))}</strong></div><div class="fact"><span>最高温度</span><strong>{h(temp_value)}</strong></div></div></section>
 <section class="panel"><h2>故障与告警</h2><div class="findings">{_finding_cards(report['findings'])}</div></section>
 <section class="panel"><h2>关键事件链</h2>{_timeline(report)}</section>
+<section class="panel"><h2>工单取证与下一步（不作为根因判据）</h2>{triage_html}</section>
 <section class="panel"><h2>资产与传感器明细</h2>
 <details><summary>当前告警（{len(report['current_alarms'])}）</summary>{_table(report['current_alarms'])}</details>
 <details><summary>温度 Top 12</summary>{_table(report['sensors']['top_temperatures'], ['name','reading','unit','status'])}</details>
@@ -170,6 +178,8 @@ footer{{color:var(--muted);text-align:center;margin-top:28px}} @media(max-width:
 <details><summary>存储（{len(inventory['storage'])}）</summary>{_table(inventory['storage'], ['Name','Protocol','Model','SerialNumber','MediaType','State'])}</details>
 <details><summary>PCIe（{len(inventory['pcie'])}）</summary>{_table(inventory['pcie'])}</details>
 <details><summary>BMC 网络</summary>{_table(inventory['network'])}</details>
+<details><summary>主机网络资产缓存（禁用 / 未使用端口不自动判故障）</summary>{_table(inventory.get('asset_analysis', {}).get('ports', []))}</details>
+<details><summary>BMC 运行态与数据质量</summary><pre>{h(json.dumps({'runtime': report.get('runtime_analysis', {}), 'data_quality': report.get('data_quality', {})}, ensure_ascii=False, indent=2))}</pre></details>
 <details><summary>FRU</summary>{_table(inventory['fru'])}</details></section>
 <footer>本报告由规则引擎基于 AMI 导出日志生成；“更换部件”类结论应结合现场复现、固件基线和厂商流程最终确认。</footer>
 </main></body></html>'''
@@ -192,14 +202,43 @@ def write_index(items: List[Dict[str, Any]], output_dir: Path, source_name: str)
         report = item["report"]
         system = report["system"]
         rows.append(
-            f'<tr><td><a href="{h(item["html"].name)}">{h(system.get("SerialNumber", report["bundle_name"]))}</a></td>'
+            f'<tr><td><a href="{h(item["html"].relative_to(output_dir).as_posix())}">{h(system.get("SerialNumber", report["bundle_name"]))}</a></td>'
             f'<td>{h(system.get("Model", "-"))}</td><td>{h(report["collection_time"] or "-")}</td>'
             f'<td class="{h(report["health"])}">{h(HEALTH_LABELS[report["health"]])}</td>'
             f'<td>{h(report["summary"]["current_alarm_count"])}</td><td>{h(report["summary"]["critical_count"])}</td></tr>'
         )
     index = f'''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>BMC 分析结果</title><style>
 body{{margin:0;background:#08111f;color:#edf4ff;font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif}}main{{max-width:1000px;margin:auto;padding:42px 24px}}h1{{margin-bottom:4px}}p{{color:#91a4bd}}table{{margin-top:24px;width:100%;border-collapse:collapse;background:#101c2e;border:1px solid #263850;border-radius:14px;overflow:hidden}}th,td{{padding:13px;text-align:left;border-bottom:1px solid #263850}}th{{color:#9ccfee}}a{{color:#4bc0ff}}.critical{{color:#ff667a}}.warning{{color:#ffbf5b}}.normal{{color:#42d392}}
-</style></head><body><main><div style="color:#4bc0ff;font-weight:700">DP2220 · AMI BMC Analyzer v0.3</div><h1>分析完成：{len(items)} 台服务器</h1><p>来源：{h(source_name)}。点击序列号查看完整报告。</p><table><thead><tr><th>序列号</th><th>型号</th><th>采集时间</th><th>健康结论</th><th>当前告警</th><th>严重发现</th></tr></thead><tbody>{''.join(rows)}</tbody></table></main></body></html>'''
+</style></head><body><main><div style="color:#4bc0ff;font-weight:700">DP2220 · AMI BMC Analyzer v{h(__version__)}</div><h1>分析完成：{len(items)} 份日志快照</h1><p>来源：{h(source_name)}。同一服务器不同采集包分别保留，不能将快照数量当成服务器台数。点击序列号查看完整报告。</p><table><thead><tr><th>序列号</th><th>型号</th><th>采集时间</th><th>健康结论</th><th>当前告警</th><th>严重发现（含历史）</th></tr></thead><tbody>{''.join(rows)}</tbody></table></main></body></html>'''
     path = output_dir / "index.html"
     path.write_text(index, encoding="utf-8")
+    return path
+
+
+def write_batch_index(cases, items, output_dir, source_name):
+    """Batch coverage includes failures/attachments; never call missing data healthy."""
+    from collections import Counter
+    output_dir.mkdir(parents=True, exist_ok=True)
+    snapshots_index = write_index(items, output_dir, source_name)
+    snapshots_index.replace(output_dir / 'snapshots.html')
+    counts = dict(Counter(c['status'] for c in cases))
+    serials = {i['report']['system'].get('SerialNumber') for i in items} - {None, ''}
+    manifest = {'version': __version__, 'source': source_name,
+                'totals': {'inputs': len(cases), 'statuses': counts, 'snapshots': len(items), 'unique_serials': len(serials)}, 'cases': cases}
+    (output_dir / 'batch.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
+    labels = {'ok': '已解析 BMC 快照', 'needs_raw_logs': '需补原始 BMC 日志', 'failed': '解压 / 解析失败'}
+    rows = []
+    for case in cases:
+        links = ' '.join('<a href="'+h(s['html'])+'">'+h(s['serial'] or '快照')+'</a>' for s in case['snapshots'])
+        warnings = ''.join('<p>'+h(w)+'</p>' for w in case['warnings'])
+        plan = ''.join('<p><strong>'+h(p['title'])+'</strong>：'+h(p['next_steps'])+'</p><p>'+h(p['precautions'])+'</p>' for p in case['triage']['plans'])
+        rows.append('<tr><td>'+h(case['source'])+'</td><td>'+h(labels.get(case['status'], case['status']))+'</td><td>'+links+'<details><summary>取证计划 / 处理提示</summary>'+warnings+plan+'</details></td></tr>')
+    content = f'''<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>全量 BMC 日志分析 v{h(__version__)}</title>
+<style>body{{font:15px/1.6 system-ui;margin:32px;color:#17324b;background:#f5f8fc}}table{{border-collapse:collapse;width:100%;background:white}}th,td{{border:1px solid #d6e0ec;padding:12px;vertical-align:top}}td:first-child{{width:30%;overflow-wrap:anywhere}}a{{color:#006db1}}details{{margin-top:10px}}summary{{cursor:pointer}}h1{{font-size:27px}}</style>
+<h1>全量日志分析 v{h(__version__)}</h1><p>来源：{h(source_name)}；{len(cases)} 个输入，{len(items)} 份 BMC 快照，{len(serials)} 个非空设备序列号。</p>
+<p>已解析 {counts.get('ok',0)}；需补原始日志 {counts.get('needs_raw_logs',0)}；失败 {counts.get('failed',0)}。重复快照分别保留，附件不当作健康服务器。</p>
+<p>文件名仅选择取证方向，不证明故障或根因。<a href="snapshots.html">全部快照及诊断报告</a></p>
+<table><thead><tr><th>输入 / 工单</th><th>覆盖状态</th><th>报告与下一步</th></tr></thead><tbody>{''.join(rows)}</tbody></table></html>'''
+    path = output_dir / 'index.html'
+    path.write_text(content, encoding='utf-8')
     return path

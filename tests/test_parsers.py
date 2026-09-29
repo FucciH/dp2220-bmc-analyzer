@@ -196,7 +196,7 @@ ipmitool sel elist
             {"sensor": "PSU1_Status", "event": "Power Supply AC lost", "direction": "Asserted", "timestamp": "09/19/2026 10:00:00", "record_id": "10"},
             {"sensor": "SysRestart", "event": "Initiated by warm reset", "direction": "Asserted", "timestamp": "09/19/2026 10:00:20", "record_id": "11"},
         ]
-        serial = "\n".join(["Attempt to send command on unstarted session. The socket may have possible timed out"] * 6)
+        serial = "\n".join(["2026-09-19T10:00:30+08:00 Attempt to send command on unstarted session. The socket may have possible timed out"] * 6)
         firmware = {"MB CPLD1 Version": "2.1.4", "MB CPLD2 Version": "2.1.3"}
         result = analyze_ac_input_cpld_risk(events, serial, firmware)
         self.assertEqual(result["confidence"], "high")

@@ -162,8 +162,14 @@ def parse_sel_detail(text: str) -> List[Dict[str, str]]:
     return records
 
 
-def parse_current_alarms(text: str, detail_records: Iterable[Dict[str, str]]) -> List[Dict[str, str]]:
+def parse_current_alarms(text: str, detail_records: Iterable[Dict[str, str]], events=None) -> List[Dict[str, str]]:
     details = list(detail_records)
+    def record_key(value):
+        try:
+            return int(str(value), 16)
+        except (ValueError, TypeError):
+            return None
+    by_record = {record_key(e.get("record_id")): e for e in (events or []) if record_key(e.get("record_id")) is not None}
     alarms: List[Dict[str, str]] = []
     for raw in text.splitlines():
         fields = dict(re.findall(r"(\w+):([^\s]+)", raw))
@@ -190,6 +196,9 @@ def parse_current_alarms(text: str, detail_records: Iterable[Dict[str, str]]) ->
                     "record_id": match.get("SEL Record ID", ""),
                 }
             )
+            event = by_record.get(record_key(match.get("SEL Record ID")))
+            if event:
+                alarm["sensor"] = event["sensor"]
         alarms.append(alarm)
     return alarms
 

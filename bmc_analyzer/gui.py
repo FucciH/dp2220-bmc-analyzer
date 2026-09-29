@@ -6,7 +6,7 @@ import webbrowser
 import sys
 from pathlib import Path
 from typing import Optional
-from tkinter import BOTH, DISABLED, END, LEFT, NORMAL, RIGHT, Button, Frame, Label, StringVar, Tk, TclError, filedialog, messagebox
+from tkinter import BOTH, DISABLED, END, LEFT, NORMAL, RIGHT, Button, Entry, Frame, Label, StringVar, Tk, TclError, filedialog, messagebox
 
 from .cli import analyze
 from .gui_input import dropped_path, output_base, validated_source
@@ -22,8 +22,9 @@ class AnalyzerApp:
     def __init__(self, root: Tk, drag_enabled: bool = False) -> None:
         self.root = root
         self.root.title("DP2220 BMC 日志一键解析")
-        self.root.geometry("760x380")
-        self.root.minsize(680, 360)
+        self.root.geometry("760x450")
+        self.root.minsize(680, 430)
+        self.issue = StringVar()
         self.status = StringVar(value="请选择 AMI BMC 日志压缩包、已解压目录或批量日志文件夹。")
         self.source: Optional[Path] = None
         self.busy = False
@@ -35,6 +36,8 @@ class AnalyzerApp:
         hint = "将日志压缩包或文件夹拖到这里（仅本机处理）" if drag_enabled else "请选择日志文件（拖拽未启用，可使用下方按钮）"
         self.path_label = Label(container, text=hint, anchor="w", justify=LEFT, wraplength=680, bg="#eef3f8", padx=12, pady=12)
         self.path_label.pack(fill="x")
+        Label(container, text="实际故障描述（可选；批量时默认用各文件名选择取证方向）", fg="#52657a").pack(anchor="w", pady=(10, 0))
+        Entry(container, textvariable=self.issue).pack(fill="x")
         actions = Frame(container)
         actions.pack(fill="x", pady=18)
         self.file_button = Button(actions, text="选择压缩包", command=self.choose_file, width=15)
@@ -94,13 +97,13 @@ class AnalyzerApp:
         self.folder_button.config(state=DISABLED)
         self.run_button.config(state=DISABLED)
         self.status.set("正在解压并分析，请稍候……")
-        threading.Thread(target=self._worker, args=(self.source,), daemon=True).start()
+        threading.Thread(target=self._worker, args=(self.source, self.issue.get()), daemon=True).start()
 
-    def _worker(self, source: Path) -> None:
+    def _worker(self, source: Path, issue: str = "") -> None:
         try:
             timestamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
             output = output_base() / timestamp
-            result = analyze(source, output)
+            result = analyze(source, output, issue, progress=lambda text: self.root.after(0, lambda value=text: self.status.set(value)))
         except Exception as exc:
             # Python clears the exception variable when leaving except.
             self.root.after(0, lambda detail=str(exc): self._failed(detail))
@@ -117,10 +120,10 @@ class AnalyzerApp:
         self._unlock()
         self.run_button.config(state=NORMAL)
         warning_count = len(result.get("warnings", []))
-        warning_text = f"，跳过 {warning_count} 个异常压缩包" if warning_count else ""
-        self.status.set(f"完成：识别 {len(result['items'])} 台服务器{warning_text}，报告已在浏览器打开。")
+        warning_text = f"，有 {warning_count} 条需核实提示" if warning_count else ""
+        self.status.set(f"完成：识别 {len(result['items'])} 份日志快照{warning_text}，报告已在浏览器打开。")
         webbrowser.open(result["index"].as_uri())
-        message = f"识别 {len(result['items'])} 台服务器{warning_text}。\n报告目录：{result['index'].parent}"
+        message = f"识别 {len(result['items'])} 份日志快照{warning_text}。\n报告目录：{result['index'].parent}"
         if warning_count:
             message += "\n\n" + "\n".join(result["warnings"][:5])
             messagebox.showwarning("解析完成（有警告）", message)

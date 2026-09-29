@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
+import stat
 import shutil
 import subprocess
 import sys
@@ -21,7 +23,34 @@ class ArchiveError(RuntimeError):
 
 def is_archive(path: Path) -> bool:
     name = path.name.lower()
-    return any(name.endswith(suffix) for suffix in ARCHIVE_SUFFIXES)
+    if any(name.endswith(suffix) for suffix in ARCHIVE_SUFFIXES):
+        return True
+    # Several AMI support bundles are named .gz although they contain TAR.
+    if name.endswith('.gz'):
+        try:
+            return tarfile.is_tarfile(path)
+        except (OSError, EOFError):
+            return False
+    return False
+
+
+def _listing_name(value: str) -> str:
+    """bsdtar quotes non-ASCII bytes as octal in some macOS locales."""
+    parts = re.split(r'(\\[0-7]{3})', value)
+    raw = b''.join(bytes([int(part[1:], 8)]) if re.fullmatch(r'\\[0-7]{3}', part) else part.encode('utf-8') for part in parts)
+    return raw.decode('utf-8', errors='replace')
+
+
+def _prepare_extracted_tree(root: Path) -> None:
+    """Normalize only derived files so read-only archive modes cannot break cleanup."""
+    if not root.is_symlink():
+        root.chmod(root.stat().st_mode | stat.S_IRWXU)
+    for directory, dirs, files in os.walk(root, followlinks=False):
+        for name in dirs + files:
+            path = Path(directory) / name
+            if not path.is_symlink():
+                extra = stat.S_IRWXU if path.is_dir() else stat.S_IRUSR | stat.S_IWUSR
+                path.chmod(path.stat().st_mode | extra)
 
 
 def _safe_member(name: str) -> bool:
@@ -43,7 +72,7 @@ def _extract_tar(source: Path, destination: Path) -> None:
     with tarfile.open(source, "r:*") as archive:
         members = archive.getmembers()
         for item in members:
-            if not _safe_member(item.name) or item.issym() or item.islnk():
+            if not _safe_member(item.name) or not (item.isfile() or item.isdir()):
                 raise ArchiveError(f"压缩包包含不安全成员: {item.name}")
         if sys.version_info >= (3, 12):
             archive.extractall(destination, members=members, filter="data")
@@ -77,7 +106,7 @@ def _extract_external(source: Path, destination: Path) -> None:
         if listing.returncode != 0:
             raise ArchiveError(listing.stderr.strip() or f"无法读取 {source.name}")
         for name in listing.stdout.splitlines():
-            if not _safe_member(name):
+            if not _safe_member(_listing_name(name)):
                 raise ArchiveError(f"压缩包包含不安全路径: {name}")
         command = [tool, "-xf", str(source), "-C", str(destination)]
     elif name == "7z":
@@ -100,21 +129,27 @@ def _extract_external(source: Path, destination: Path) -> None:
 def extract_archive(source: Path, destination: Path) -> None:
     destination.mkdir(parents=True, exist_ok=True)
     lower = source.name.lower()
-    if lower.endswith(".zip"):
-        _extract_zip(source, destination)
-    elif lower.endswith((".tar", ".tar.gz", ".tgz")):
-        _extract_tar(source, destination)
-    elif lower.endswith((".rar", ".7z")):
-        _extract_external(source, destination)
-    else:
-        raise ArchiveError(f"暂不支持该文件格式: {source.name}")
+    try:
+        if lower.endswith(".zip"):
+            _extract_zip(source, destination)
+        elif lower.endswith((".tar", ".tar.gz", ".tgz", ".gz")):
+            _extract_tar(source, destination)
+        elif lower.endswith((".rar", ".7z")):
+            _extract_external(source, destination)
+        else:
+            raise ArchiveError(f"暂不支持该文件格式: {source.name}")
+    except (tarfile.TarError, zipfile.BadZipFile, EOFError) as exc:
+        raise ArchiveError(f"压缩包损坏或格式不符 {source.name}: {exc}") from exc
+    finally:
+        _prepare_extracted_tree(destination)
 
 
-def _extract_nested(root: Path, max_depth: int = 2) -> None:
+def _extract_nested(root: Path, max_depth: int = 6) -> List[str]:
     scanned = set()
     frontier = [root]
     nested_root = root / "__bmc_nested__"
     counter = 0
+    warnings = []
     for _ in range(max_depth):
         archives = []
         for base in frontier:
@@ -130,10 +165,13 @@ def _extract_nested(root: Path, max_depth: int = 2) -> None:
             destination = nested_root / f"{counter:03d}_{source.name.replace('.', '_')}"
             try:
                 extract_archive(source, destination)
-            except ArchiveError:
-                # Some AMI bundles carry unrelated or partially written archives.
+            except (ArchiveError, OSError) as exc:
+                warnings.append(f"嵌套压缩包 {source.name} 未解压：{exc}")
                 continue
             frontier.append(destination)
+    if frontier and any(is_archive(p) for base in frontier for p in base.rglob('*') if p.is_file()):
+        warnings.append(f"达到嵌套解压深度上限 {max_depth}，请单独选择内层日志包")
+    return warnings
 
 
 @contextlib.contextmanager
@@ -156,7 +194,7 @@ def materialize_input(source: Path) -> Iterator[Tuple[List[Path], List[str]]]:
                 destination = staging / f"{index:04d}_{archive.name.replace('.', '_')}"
                 try:
                     extract_archive(archive, destination)
-                    _extract_nested(destination)
+                    warnings.extend(_extract_nested(destination))
                 except (ArchiveError, OSError) as exc:
                     warnings.append(f"跳过 {archive.name}: {exc}")
             # Search both the original directory (already unpacked bundles) and
@@ -168,8 +206,8 @@ def materialize_input(source: Path) -> Iterator[Tuple[List[Path], List[str]]]:
     with tempfile.TemporaryDirectory(prefix="dp2220-bmc-") as temp:
         root = Path(temp)
         extract_archive(source, root)
-        _extract_nested(root)
-        yield [root], []
+        warnings = _extract_nested(root)
+        yield [root], warnings
 
 
 def discover_bundles(root: Path) -> List[Path]:
